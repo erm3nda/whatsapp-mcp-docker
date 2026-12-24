@@ -378,30 +378,41 @@ def _run_connection():
 
 
 def start_login() -> tuple[bool, str]:
-    """Begin pairing / connecting on demand."""
-    global _connect_thread, _login_in_progress
+    """Begin pairing / connecting on demand without overlapping clients."""
+    global _client, _connect_thread, _login_in_progress
     with _conn_lock:
         if _connect_thread and _connect_thread.is_alive():
-            return False, "already connecting or connected"
+            if _connected or _login_in_progress:
+                return False, "already connecting or connected"
+            return False, "previous attempt still stopping; retry shortly"
+        if _client is None:
+            _client = _build_client()
         _login_in_progress = not _is_paired()
         _connect_thread = threading.Thread(target=_run_connection, daemon=True)
         _connect_thread.start()
-    return True, "login started — watch for the QR code" if _login_in_progress \
-        else "resuming existing session"
+    return True, "login started - watch for the QR code" if _login_in_progress else "resuming existing session"
 
 
 def stop_login() -> tuple[bool, str]:
-    """Stop an in-progress pairing (won't drop an already-paired session)."""
-    global _login_in_progress
-    if _is_paired():
-        return False, "already paired; refusing to disconnect a live session"
-    try:
-        if _client:
-            _client.disconnect()
-        _login_in_progress = False
-        return True, "login stopped"
-    except Exception as e:
-        return False, f"error: {e}"
+    """Stop an unpaired attempt and wait for the blocking connect to return."""
+    global _client, _connect_thread, _login_in_progress
+    with _conn_lock:
+        if _is_paired() or _connected:
+            return False, "already paired; refusing to disconnect a live session"
+        try:
+            if _client and _connect_thread and _connect_thread.is_alive():
+                # Modern Neonize's disconnect alone does not end blocking connect.
+                stop = getattr(_client, 'stop', _client.disconnect)
+                stop()
+                _connect_thread.join(timeout=5)
+                if _connect_thread.is_alive():
+                    return False, "previous attempt still stopping"
+            _connect_thread = None
+            _client = None
+            _login_in_progress = False
+            return True, "login stopped"
+        except Exception as e:
+            return False, f"error: {e}"
 
 
 def status() -> dict:
@@ -623,7 +634,7 @@ class _ControlHandler(BaseHTTPRequestHandler):
 
 
 def _start_control_server():
-    srv = ThreadingHTTPServer(("0.0.0.0", CONTROL_PORT), _ControlHandler)
+    srv = ThreadingHTTPServer((os.environ.get("WHATSAPP_CONTROL_HOST", "0.0.0.0"), CONTROL_PORT), _ControlHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"[bridge] control API on :{CONTROL_PORT} (/api/login, /api/logout, /api/status)", flush=True)
 

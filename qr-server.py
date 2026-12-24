@@ -8,6 +8,9 @@ logs for the latest `QR_CODE_RAW:` line, renders it to a PNG server-side
 Usage:  python qr-server.py   ->  open http://localhost:8765
 """
 import http.server
+import os
+import time
+from pathlib import Path
 import socketserver
 import subprocess
 import threading
@@ -16,9 +19,9 @@ import json
 import urllib.request
 import qrcode
 
-PORT = 8765
+PORT = int(os.environ.get("WHATSAPP_QR_PORT", "8765"))
 CONTAINER = "whatsapp-mcp"
-CONTROL_URL = "http://localhost:8080/api"   # bridge login control API
+CONTROL_URL = os.environ.get("WHATSAPP_CONTROL_URL", "http://localhost:8080/api")   # bridge login control API
 _latest = {"code": ""}
 
 
@@ -31,6 +34,22 @@ def _bridge_post(path):
         return 502, json.dumps({"success": False, "message": str(e)}).encode()
 
 def tail_logs():
+    # In native mode, follow the private local process log instead of Docker.
+    log_path = os.environ.get("WHATSAPP_LOCAL_LOG")
+    if log_path:
+        path = Path(log_path)
+        while not path.exists():
+            time.sleep(0.2)
+        with path.open(encoding="utf-8", errors="replace") as log:
+            log.seek(0, 2)  # discard old/expired pairing codes
+            while True:
+                line = log.readline()
+                if not line:
+                    time.sleep(0.15)
+                    continue
+                if "QR_CODE_RAW:" in line:
+                    _latest["code"] = line.split("QR_CODE_RAW:", 1)[1].strip()
+        return
     # Follow the container's stdout and keep the most recent QR code.
     proc = subprocess.Popen(
         ["docker", "logs", "-f", "--tail", "50", CONTAINER],
@@ -73,29 +92,51 @@ ready to scan, and stop as soon as you're paired.</p>
   <button id="stop" onclick="stop()">Stop</button>
 </div>
 <script>
-let timer = null;
-async function tick(){
-  try{
-    const code = (await (await fetch('/code')).text()).trim();
-    const status = document.getElementById('status');
-    if(!code){ status.textContent = "waiting for bridge to emit a code…"; return; }
-    if(code === "PAIRED"){ status.textContent = "✅ already paired — you can stop and close this tab"; stop(); return; }
-    document.getElementById('qr').src = '/qr.png?t=' + Date.now();
-    status.textContent = "code refreshes automatically — scan promptly, then click Stop";
-  }catch(e){ document.getElementById('status').textContent = "server gone — is qr-server.py still running?"; }
+let active = false, generation = 0, lastCode = "", imageURL = null;
+const statusEl = () => document.getElementById('status');
+async function tick(id){
+  if(!active || id !== generation) return;
+  try {
+    const code = (await (await fetch('/code', {cache:'no-store'})).text()).trim();
+    if(!active || id !== generation) return;
+    if(code === 'PAIRED') {
+      active = false; statusEl().textContent = 'Already paired.';
+      document.getElementById('qr').style.display = 'none'; return;
+    }
+    if(!code) statusEl().textContent = 'Waiting for the QR code...';
+    else if(code !== lastCode) {
+      const response = await fetch('/qr.png?t=' + Date.now(), {cache:'no-store'});
+      if(!response.ok) throw new Error('QR image unavailable');
+      const blob = await response.blob();
+      if(!active || id !== generation) return;
+      const url = URL.createObjectURL(blob);
+      const img = document.getElementById('qr');
+      if(imageURL) URL.revokeObjectURL(imageURL);
+      imageURL = url; img.src = url; img.style.display = ''; lastCode = code;
+      statusEl().textContent = 'Scan with WhatsApp; the image updates only when the code changes.';
+    }
+  } catch(e) { if(active && id === generation) statusEl().textContent = 'Waiting for QR image: ' + e.message; }
+  if(active && id === generation) setTimeout(()=>tick(id), 1000);
 }
 async function start(){
-  if(timer) return;
+  if(active) return;
+  active = true; const id = ++generation; lastCode = '';
   document.getElementById('gen').disabled = true;
   document.getElementById('wrap').style.display = 'block';
-  document.getElementById('status').textContent = "asking the bridge to start pairing…";
-  try{ await fetch('/start', {method:'POST'}); }catch(e){}
-  tick();
-  timer = setInterval(tick, 2000);
+  document.getElementById('qr').style.display = 'none';
+  statusEl().textContent = 'Starting pairing...';
+  try {
+    const r = await fetch('/start', {method:'POST'}), result = await r.json();
+    if(!result.success) throw new Error(result.message || 'Pairing could not start');
+    tick(id);
+  } catch(e) { active=false; document.getElementById('gen').disabled=false; statusEl().textContent=e.message; }
 }
 async function stop(){
-  if(timer){ clearInterval(timer); timer = null; }
-  try{ await fetch('/stop', {method:'POST'}); }catch(e){}
+  active = false; ++generation; lastCode='';
+  document.getElementById('gen').disabled = true;
+  try { const r = await fetch('/stop', {method:'POST'}); await r.json(); } catch(e) {}
+  if(imageURL) URL.revokeObjectURL(imageURL); imageURL = null;
+  document.getElementById('qr').removeAttribute('src');
   document.getElementById('wrap').style.display = 'none';
   document.getElementById('gen').disabled = false;
 }
@@ -110,7 +151,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
     def do_GET(self):
         if self.path == "/code":
             self._send(_latest["code"].encode(), "text/plain")
@@ -129,6 +173,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(body, "application/json")
         elif self.path == "/stop":
             status, body = _bridge_post("/logout")
+            _latest["code"] = ""
             self._send(body, "application/json")
         else:
             self._send(b'{"error":"not found"}', "application/json")
