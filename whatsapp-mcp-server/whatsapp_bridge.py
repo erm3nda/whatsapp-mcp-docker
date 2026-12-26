@@ -9,6 +9,7 @@ control HTTP API (so the bridge never generates QR codes until asked).
 Everything runs inside the MCP server process — one language, one container.
 """
 import json
+import ipaddress
 import os
 import re
 import sqlite3
@@ -57,6 +58,22 @@ _conn_lock = threading.Lock()
 _connect_thread: "threading.Thread | None" = None
 _login_in_progress = False
 _connected = False
+
+
+def _verified_account_phone(device) -> str | None:
+    """Return only the phone from the authenticated device's phone JID.
+
+    Never resolve an account through address-book or LID data: those identify
+    contacts, not necessarily the account paired to this bridge.
+    """
+    jid = getattr(device, "JID", None)
+    if jid is None or getattr(jid, "Server", "") != "s.whatsapp.net":
+        return None
+    user = getattr(jid, "User", "")
+    if not isinstance(user, str) or not re.fullmatch(r"[1-9][0-9]{6,14}", user):
+        return None
+    return f"+{user}"
+
 
 # jid string -> display name (contacts + group subjects + pushnames)
 _names: "dict[str, str]" = {}
@@ -467,11 +484,32 @@ def stop_login() -> tuple[bool, str]:
 
 
 def status() -> dict:
+    account_phone = None
+    if _connected and _client is not None:
+        try:
+            device = _client.me or _client.get_me()
+            account_phone = _verified_account_phone(device)
+        except Exception:
+            # Connection state remains useful even when Neonize has not yet
+            # exposed an authenticated device identity.
+            account_phone = None
     return {
         "paired": _is_paired(),
         "connected": _connected,
         "login_in_progress": _login_in_progress,
+        "account_phone": account_phone,
     }
+
+
+def status_for_peer(address: str) -> dict:
+    result = status()
+    try:
+        is_loopback = ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        is_loopback = False
+    if not is_loopback:
+        result["account_phone"] = None
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -718,7 +756,8 @@ class _ControlHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/status":
-            self._json(200, status())
+            # The control API listens on all interfaces in some deployments.
+            self._json(200, status_for_peer(self.client_address[0]))
         else:
             self._json(404, {"error": "not found"})
 

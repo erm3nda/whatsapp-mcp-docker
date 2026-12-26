@@ -11,12 +11,14 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).parent
 import sys
 sys.path.insert(0, str(ROOT / "whatsapp-mcp-server"))
 import dashboard_hooks
+import whatsapp_bridge as bridge
 spec = importlib.util.spec_from_file_location("qr_server", ROOT / "qr-server.py")
 qr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qr)
@@ -76,13 +78,159 @@ class DashboardRoutesTests(unittest.TestCase):
             return r.status, r.read(), r.headers
 
     def test_connection_status_and_qr_indicators(self):
-        state={"available":True,"paired":False,"connected":False,"login_in_progress":False}
+        state={"available":True,"paired":False,"connected":False,"login_in_progress":False,"account_phone":None}
         with patch.object(qr,"_bridge_status",return_value=state):
             status,body,_=self.request("/api/connection")
             self.assertEqual(status,200);self.assertEqual(json.loads(body),state)
         _,page,_=self.request("/qr")
         self.assertIn(b"qr-disconnected",page);self.assertIn(b"connection-state",page)
+        self.assertIn(b"account-phone",page);self.assertIn("Número no disponible".encode(),page)
         self.assertIn(b".text()).trim()",page)
+        self.assertIn(b"setInterval(refreshConnection,2500)",page)
+
+    def test_summary_has_no_graphs_and_keeps_numeric_counters_and_recent_chats(self):
+        _, body, _ = self.request("/dashboard")
+        html = body.decode()
+        self.assertIn('id="metrics"', html)
+        self.assertIn("Chats recientes", html)
+        self.assertNotIn("chart-grid", html)
+        self.assertNotIn("drawCharts", html)
+        _, body, _ = self.request("/api/dashboard")
+        self.assertEqual(json.loads(body)["messages"], 3)
+
+    def test_local_delete_ui_is_per_item_confirmed_and_ajax_only(self):
+        _, body, _ = self.request("/mensajes")
+        html = body.decode()
+        self.assertIn("confirm(confirmation)", html)
+        self.assertIn("SQLite local de WhatsApp MCP", html)
+        self.assertIn("No se borrar" + chr(225) + " nada en WhatsApp", html)
+        self.assertIn("method:'DELETE'", html)
+        self.assertIn("schedulePeriodicRefresh(()=>dataPage(kind,page))", html)
+        self.assertNotIn("location.reload", html)
+
+    def test_authenticated_account_phone_not_contacts_and_session_changes(self):
+        # The authenticated device JID is the source. Contact entries are
+        # intentionally unrelated and are never consulted by this API.
+        first = SimpleNamespace(JID=SimpleNamespace(
+            User="14155550123", Server="s.whatsapp.net"))
+        second = SimpleNamespace(JID=SimpleNamespace(
+            User="442079460123", Server="s.whatsapp.net"))
+        contacts = {"phone_number": "19995550111"}
+        self.assertNotEqual(first.JID.User, contacts["phone_number"])
+        client = SimpleNamespace(me=first)
+        with patch.object(bridge, "_client", client), \
+             patch.object(bridge, "_connected", True), \
+             patch.object(bridge, "_is_paired", return_value=True):
+            self.assertEqual(bridge.status()["account_phone"], "+14155550123")
+            client.me = second
+            self.assertEqual(bridge.status()["account_phone"], "+442079460123")
+            with patch.object(bridge, "_connected", False):
+                self.assertIsNone(bridge.status()["account_phone"])
+            self.assertIsNone(bridge.status_for_peer("203.0.113.8")["account_phone"])
+            self.assertEqual(
+                bridge.status_for_peer("127.0.0.1")["account_phone"],
+                "+442079460123",
+            )
+
+    def test_account_phone_requires_verified_phone_jid(self):
+        invalid_devices = (
+            SimpleNamespace(JID=SimpleNamespace(User="14155550123", Server="lid")),
+            SimpleNamespace(JID=SimpleNamespace(User="not-a-number", Server="s.whatsapp.net")),
+            SimpleNamespace(JID=SimpleNamespace(User="123456", Server="s.whatsapp.net")),
+            SimpleNamespace(JID=None),
+            None,
+        )
+        for device in invalid_devices:
+            with self.subTest(device=device):
+                self.assertIsNone(bridge._verified_account_phone(device))
+
+    def test_connection_api_drops_unverified_or_disconnected_account_phone(self):
+        for state, expected in (
+            ({"available": True, "paired": True, "connected": False,
+              "login_in_progress": False, "account_phone": "+14155550123"}, None),
+            ({"available": True, "paired": True, "connected": True,
+              "login_in_progress": False, "account_phone": "not-verified"}, None),
+            ({"available": True, "paired": True, "connected": True,
+              "login_in_progress": False, "account_phone": "+14155550123"}, "+14155550123"),
+        ):
+            with self.subTest(state=state), patch.object(qr, "_bridge_status", return_value=state):
+                _, body, _ = self.request("/api/connection")
+                self.assertEqual(json.loads(body)["account_phone"], expected)
+
+    def test_protocol_filter_uses_protobuf_and_keeps_unknown_sender_and_captionless_media(self):
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        chat = "fixture-unidentified@lid"
+        protocol = Message()
+        protocol.protocolMessage.type = 5
+        protocol_raw = protocol.SerializeToString()
+        image = Message()
+        image.imageMessage.caption = ""
+        image_raw = image.SerializeToString()
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.execute("INSERT INTO chats VALUES(?,?,?)", (chat, "", "ignored"))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                       ("protocol-only", chat, "", "2027-03-01 10:00:00", 0, None, None, protocol_raw))
+            for i in range(19):
+                db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                           (f"text-{i}", chat, "synthetic fixture text",
+                            f"2027-03-01 10:{i+1:02}:00", 0, None, None, b""))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                       ("image-only", chat, "", "2027-03-01 11:00:00", 0,
+                        "image", None, image_raw))
+            db.commit()
+        pages = []
+        for page in range(4):
+            _, body, _ = self.request(f"/api/messages?page={page}&size=7")
+            pages.append(json.loads(body))
+        self.assertEqual([x["total"] for x in pages], [23, 23, 23, 23])
+        self.assertEqual([len(x["items"]) for x in pages], [7, 7, 7, 2])
+        visible = [item for result in pages for item in result["items"]]
+        self.assertEqual(len(visible), 23)
+        self.assertTrue(all(item["text"] != "Evento de sincronización del historial" for item in visible))
+        self.assertTrue(any(item["text"] == "Imagen adjunta" for item in visible))
+        self.assertTrue(any(item["chat"] == "Sin identificar" for item in visible))
+        _, body, _ = self.request("/api/dashboard")
+        self.assertEqual(json.loads(body)["messages"], 23)
+
+    def test_local_delete_tokens_are_scoped_and_chat_deletes_only_its_messages(self):
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.execute("INSERT INTO contacts VALUES(?,?,?)", ("fixture-a@s.whatsapp.net", "Fixture A", "15550000001"))
+            db.execute("INSERT INTO contacts VALUES(?,?,?)", ("fixture-b@s.whatsapp.net", "Fixture B", "15550000002"))
+            db.commit()
+        _, body, _ = self.request("/api/chats")
+        chats = json.loads(body)["items"]
+        selected = next(item for item in chats if item["name"] == "A")
+        status, body, _ = self.request("/api/local-record", "DELETE",
+            {"kind": "chat", "token": selected["delete_token"]})
+        result = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["messages_deleted"], 3)
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM chats").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT name FROM chats").fetchone()[0], "B")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0], 2)
+        _, body, _ = self.request("/api/contacts")
+        contact = json.loads(body)["items"][0]
+        self.request("/api/local-record", "DELETE",
+            {"kind": "contact", "token": contact["delete_token"]})
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0], 1)
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.request("/api/local-record", "DELETE", {"kind": "contact", "token": selected["delete_token"]})
+        self.assertEqual(err.exception.code, 404)
+
+    def test_message_delete_removes_exact_local_row_and_refreshes_total(self):
+        _, body, _ = self.request("/api/messages?page=0&size=2")
+        listing = json.loads(body)
+        self.assertEqual(listing["total"], 3)
+        self.request("/api/local-record", "DELETE",
+            {"kind": "message", "token": listing["items"][0]["delete_token"]})
+        _, body, _ = self.request("/api/messages?page=0&size=2")
+        updated = json.loads(body)
+        self.assertEqual(updated["total"], 2)
+        self.assertEqual(len(updated["items"]), 2)
+        self.assertTrue(all("delete_token" in item for item in updated["items"]))
 
     def test_routes_dashboard_gallery_pagination_and_sensitive_file_guard(self):
         for route in ("/", "/dashboard", "/qr", "/hooks", "/galeria", "/mcp-panel"):
@@ -102,7 +250,9 @@ class DashboardRoutesTests(unittest.TestCase):
         counts=json.loads(body)
         self.assertEqual({k:counts[k] for k in ("chats","messages","files","media")},
                          {"chats":2,"messages":3,"files":25,"media":25})
-        self.assertEqual(len(counts["message_activity"]),7)
+        self.assertNotIn("message_activity",counts)
+        self.assertNotIn(b"chart-grid",page)
+        self.assertNotIn(b"drawCharts",page)
         _, body, _ = self.request("/api/gallery?page=0&type=image")
         first = json.loads(body)
         self.assertEqual((len(first["items"]), first["total"], first["more"]), (24,25,True))
@@ -302,16 +452,15 @@ class DashboardRoutesTests(unittest.TestCase):
         _, body, _ = self.request("/api/recent-chats?limit=20")
         card = next(item for item in json.loads(body)["items"] if item["name"] == "Synthetic Event Group")
         self.assertEqual(card["snippet"], "synthetic useful text")
-        self.assertEqual(card["timestamp"], "2027-02-01 10:05:00")
+        self.assertEqual(card["timestamp"], "2027-02-01 10:00:00")
         self.assertEqual(card["preview_timestamp"], "2027-02-01 10:00:00")
-        self.assertTrue(card["preview_is_older"])
-        self.assertEqual(card["activity_kind"], "protocol")
+        self.assertFalse(card["preview_is_older"])
+        self.assertNotEqual(card["activity_kind"], "protocol")
 
         _, expanded_body, _ = self.request("/api/chat-messages?id=" + card["id"])
         expanded = json.loads(expanded_body)["items"]
-        self.assertEqual(len(expanded), 5)
-        self.assertTrue(all(item["kind"] == "event" and item["from"] == "Evento" for item in expanded))
-        self.assertTrue(all(item["text"] == "Evento de sincronización del historial" for item in expanded))
+        self.assertEqual(len(expanded), 1)
+        self.assertTrue(all(item["kind"] != "event" for item in expanded))
 
     def test_latest_empty_record_keeps_previous_preview_and_media_gets_type_label(self):
         chat = "synthetic-empty@g.us"
@@ -490,6 +639,12 @@ class DashboardRoutesTests(unittest.TestCase):
         self.assertEqual(err.exception.code, 401)
         req = urllib.request.Request(self.base + "/api/hooks", data=b"{}", method="POST",
                                      headers={"Content-Type":"application/json","Origin":"http://evil.example"})
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(req)
+        self.assertEqual(err.exception.code, 403)
+        req = urllib.request.Request(self.base + "/api/local-record", data=b'{"kind":"message","token":"x"}',
+                                     method="DELETE", headers={
+                                         "Content-Type":"application/json","Origin":"http://evil.example"})
         with self.assertRaises(urllib.error.HTTPError) as err:
             urllib.request.urlopen(req)
         self.assertEqual(err.exception.code, 403)
