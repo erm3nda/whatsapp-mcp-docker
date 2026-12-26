@@ -496,6 +496,13 @@ class DashboardRoutesTests(unittest.TestCase):
         self.assertIn("setInterval(()=>{if(!document.hidden",html)
         self.assertNotIn('<select id="type">',html)
         self.assertIn("gallery(0,b.dataset.type)",html)
+        self.assertIn("gallery(page-1,type)",html)
+        self.assertIn("gallery(page+1,type)",html)
+        self.assertIn("`${page}:${type}:${JSON.stringify(d)}`",html)
+        self.assertIn("if(requestId!==galleryRequestId)return",html)
+        self.assertIn(".gallery-controls{gap:8px 12px;margin-bottom:12px}",html)
+        self.assertIn(".filter-pill{padding:6px 8px;border:1px solid transparent;border-radius:6px",html)
+        self.assertNotIn(".filter-pill{padding:7px 12px;border:1px solid #405045;border-radius:999px",html)
 
     def test_recent_chat_resolves_lid_to_contact_without_exposing_ids(self):
         lid = "synthetic-contact@lid"
