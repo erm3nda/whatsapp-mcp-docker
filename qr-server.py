@@ -146,9 +146,149 @@ def _file_kind(path):
 
 def _clean_chat_name(name, jid=""):
     value = name if isinstance(name, str) else ""
-    if not value.strip() or value == jid:
-        return "Chat sin nombre"
-    return "".join(ch for ch in value.strip() if ch.isprintable())[:100] or "Chat sin nombre"
+    if value.strip() and value.strip() != jid:
+        return "".join(ch for ch in value.strip() if ch.isprintable())[:100] or "Conversación"
+    if jid.endswith("@g.us"):
+        return "Grupo de WhatsApp"
+    if jid.endswith("@newsletter"):
+        return "Canal de WhatsApp"
+    if jid.endswith("@broadcast"):
+        return "Lista de difusión"
+    if jid.endswith("@s.whatsapp.net") or jid.endswith("@lid"):
+        return "Contacto directo"
+    return "Conversación"
+
+
+def _chat_display_name(db, jid, stored_name, tables):
+    """Resolve only this chat's own identity, including WhatsApp LID mappings."""
+    valid_stored = stored_name if isinstance(stored_name, str) and stored_name.strip() and stored_name.strip() != jid else ""
+    candidates = [jid]
+    verified_phone_jids = []
+    if "lid_mappings" in tables:
+        mapping_columns = {row[1] for row in db.execute("PRAGMA table_info(lid_mappings)")}
+        if {"lid_jid", "phone_jid"}.issubset(mapping_columns):
+            mapped = db.execute("SELECT phone_jid FROM lid_mappings WHERE lid_jid=?", (jid,)).fetchone()
+            if mapped and mapped[0]:
+                candidates.append(mapped[0])
+                if mapped[0].endswith("@s.whatsapp.net"):
+                    verified_phone_jids.append(mapped[0])
+            inverse = db.execute("SELECT lid_jid FROM lid_mappings WHERE phone_jid=?", (jid,)).fetchone()
+            if inverse and inverse[0]:
+                candidates.append(inverse[0])
+
+    contacts = {}
+    if "contacts" in tables:
+        contact_columns = {row[1] for row in db.execute("PRAGMA table_info(contacts)")}
+        if "jid" in contact_columns:
+            fields = ["jid"]
+            if "name" in contact_columns:
+                fields.append("name")
+            if "phone_number" in contact_columns:
+                fields.append("phone_number")
+            placeholders = ",".join("?" for _ in set(candidates))
+            rows = db.execute(
+                f"SELECT {','.join(fields)} FROM contacts WHERE jid IN ({placeholders})",
+                tuple(dict.fromkeys(candidates)),
+            ).fetchall()
+            for row in rows:
+                contacts[row[0]] = dict(zip(fields, row))
+
+    def usable_contact_name(record):
+        value = record.get("name") if record else None
+        return value.strip() if isinstance(value, str) and value.strip() and value.strip() not in candidates else ""
+
+    if valid_stored:
+        return _clean_chat_name(valid_stored, jid)
+    for candidate in candidates:
+        name = usable_contact_name(contacts.get(candidate))
+        if name:
+            return _clean_chat_name(name, jid)
+
+    is_direct = jid.endswith("@lid") or jid.endswith("@s.whatsapp.net")
+    if is_direct:
+        verified_numbers = []
+        for candidate in candidates:
+            record = contacts.get(candidate) or {}
+            number = record.get("phone_number")
+            if isinstance(number, str) and re.fullmatch(r"\+?[\d ()-]{5,24}", number.strip()):
+                digits = re.sub(r"\D", "", number)
+                if 5 <= len(digits) <= 15:
+                    verified_numbers.append(("+" if number.strip().startswith("+") else "") + digits)
+        verified_phone_jids.extend(
+            candidate for candidate in candidates if candidate.endswith("@s.whatsapp.net")
+        )
+        for phone_jid in verified_phone_jids:
+            number = phone_jid.split("@", 1)[0].split(":", 1)[0]
+            if number.isdigit() and 5 <= len(number) <= 15:
+                verified_numbers.append(number)
+        if verified_numbers:
+            return f"Contacto · número verificado {verified_numbers[0]}"
+    return _clean_chat_name("", jid)
+
+
+def _raw_message_info(raw):
+    """Return local preview metadata/text only; never expose protobuf identifiers."""
+    if not raw:
+        return "unknown", "", ""
+    try:
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        message = Message.FromString(bytes(raw))
+    except Exception:
+        return "unknown", "", ""
+    if message.HasField("protocolMessage"):
+        protocol = message.protocolMessage
+        field = protocol.DESCRIPTOR.fields_by_name.get("type")
+        enum_value = field.enum_type.values_by_number.get(protocol.type) if field and field.enum_type else None
+        return "protocol", "", enum_value.name.lower() if enum_value else "unknown"
+    if message.HasField("conversation"):
+        return "text", message.conversation, ""
+    if message.HasField("extendedTextMessage"):
+        return "text", message.extendedTextMessage.text, ""
+    for field, kind, text_field in (
+        ("imageMessage", "image", "caption"),
+        ("videoMessage", "video", "caption"),
+        ("audioMessage", "audio", ""),
+        ("documentMessage", "document", "caption"),
+        ("stickerMessage", "sticker", ""),
+    ):
+        if message.HasField(field):
+            value = getattr(message, field)
+            return kind, getattr(value, text_field) if text_field else "", ""
+    fields = [field.name for field, _ in message.ListFields() if field.name != "messageContextInfo"]
+    return (fields[0], "", "") if fields else ("unknown", "", "")
+
+
+def _preview_for_record(content, media_type, filename, raw_message):
+    raw_kind, raw_text, protocol_kind = _raw_message_info(raw_message)
+    text = (content or "").strip() or (raw_text or "").strip()
+    media = (media_type or "").strip().lower() or (
+        raw_kind if raw_kind in {"image", "video", "audio", "document", "sticker"} else ""
+    )
+    if text:
+        return text, "text", raw_kind, protocol_kind
+    labels = {
+        "image": "Imagen adjunta",
+        "video": "Vídeo adjunto",
+        "audio": "Audio adjunto",
+        "document": "Documento adjunto",
+        "sticker": "Sticker",
+    }
+    if media:
+        label = labels.get(media, "Adjunto")
+        if filename and media == "document":
+            label = f"{label}: {Path(filename).name[:80]}"
+        return label, "media", raw_kind, protocol_kind
+    return "", "empty", raw_kind, protocol_kind
+
+
+def _event_label(protocol_kind):
+    known = {
+        "history_sync_notification": "Evento de sincronización del historial",
+        "message_revoke": "Evento de mensaje",
+        "ephemeral_setting": "Evento de configuración del chat",
+        "app_state_sync_key_share": "Evento de sincronización",
+    }
+    return known.get(protocol_kind, "Evento de protocolo")
 
 
 def _media_capability(path):
@@ -250,7 +390,7 @@ h1{font-size:19px;margin:0 0 10px}h2{font-size:14px;margin:0 0 7px}.muted{color:
 button,input,select{font:inherit;color:inherit;background:#101712;border:1px solid #405045;border-radius:6px;padding:6px 8px;min-width:0}button{cursor:pointer;background:#254331;color:#dff8e7}button.secondary{background:#242d27}button.danger{background:#512d2d}
 label{display:grid;gap:3px}.row{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.notice{color:#f3cc89}.chat-list{border-top:1px solid var(--line)}
 .chat-row{border-bottom:1px solid var(--line)}.chat-row summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:minmax(120px,1fr) minmax(150px,2fr) minmax(105px,auto);gap:10px;align-items:center;padding:7px 2px}
-.chat-row summary::-webkit-details-marker{display:none}.chat-name{font-weight:650}.chat-snippet{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c4cec6}.chat-time{color:var(--muted);text-align:right;font-size:12px}.chat-detail{padding:2px 6px 7px 14px}.message-line{display:grid;grid-template-columns:50px minmax(0,1fr) auto;gap:8px;padding:4px 0;border-top:1px solid #263129}.message-from{color:var(--green);font-size:12px}.message-text{overflow-wrap:anywhere}.message-time{color:var(--muted);font-size:11px}
+.chat-row summary::-webkit-details-marker{display:none}.chat-name{font-weight:650}.chat-snippet{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c4cec6}.chat-time{color:var(--muted);text-align:right;font-size:11px;white-space:nowrap}.preview-time{color:#bdc9c0;font-size:11px}.chat-detail{padding:2px 6px 7px 14px}.message-line{display:grid;grid-template-columns:50px minmax(0,1fr) auto;gap:8px;padding:4px 0;border-top:1px solid #263129}.message-from{color:var(--green);font-size:12px}.message-text{overflow-wrap:anywhere}.message-time{color:var(--muted);font-size:11px}
 .client-line{display:grid;grid-template-columns:minmax(130px,1fr) minmax(140px,2fr);gap:8px;padding:5px 2px;border-top:1px solid var(--line)}
 .mcp-view{overflow-y:scroll;scrollbar-color:#668675 #1a211c;scrollbar-width:auto}
 .mcp-view body{overflow-x:clip}
@@ -268,7 +408,7 @@ label{display:grid;gap:3px}.row{display:flex;gap:7px;align-items:center;flex-wra
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px}.file-card{padding:8px;margin:0;min-width:0}.file-name{font-weight:600;overflow-wrap:anywhere}.file-meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere;margin-top:3px}
 .preview{width:100%;aspect-ratio:16/10;display:flex;align-items:center;justify-content:center;background:#0d120e;border-radius:6px;overflow:hidden;margin-bottom:6px}.preview img,.preview video{width:100%;height:100%;object-fit:cover}.preview video{background:#000}.preview.missing{flex-direction:column;gap:4px;color:#c2c9c3;text-align:center;padding:8px}.file-icon{font-size:27px;color:var(--green);font-weight:750}.audio-preview{width:100%;margin:7px 0}.file-actions{display:flex;gap:6px;margin-top:7px}.file-actions a{padding:4px 7px;border:1px solid #405045;border-radius:6px;font-size:11px}.pager{margin-top:8px}
 #qr{background:white;padding:8px;border-radius:8px;max-width:100%;height:auto}.qr-copy{margin:4px 0 8px;color:var(--muted)}
-@media(max-width:720px){header{display:block}nav{margin-top:5px}.hook-form{grid-template-columns:repeat(2,minmax(0,1fr))}.hook-form .wide{grid-column:1/-1}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.chat-row summary{grid-template-columns:minmax(0,1fr) auto}.chat-snippet{grid-column:1/-1;grid-row:2}.chat-time{grid-column:2;grid-row:1}.tiles{grid-template-columns:repeat(auto-fill,minmax(135px,1fr))}.mcp-grid{grid-template-columns:minmax(0,1fr)}.mcp-clients{grid-column:1;grid-row:1}.mcp-main{grid-column:1;grid-row:2}}
+@media(max-width:720px){.chat-time{white-space:normal;max-width:110px}header{display:block}nav{margin-top:5px}.hook-form{grid-template-columns:repeat(2,minmax(0,1fr))}.hook-form .wide{grid-column:1/-1}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.chat-row summary{grid-template-columns:minmax(0,1fr) auto}.chat-snippet{grid-column:1/-1;grid-row:2}.chat-time{grid-column:2;grid-row:1}.tiles{grid-template-columns:repeat(auto-fill,minmax(135px,1fr))}.mcp-grid{grid-template-columns:minmax(0,1fr)}.mcp-clients{grid-column:1;grid-row:1}.mcp-main{grid-column:1;grid-row:2}}
 @media(max-width:420px){main{padding:0 8px}.hook-form{grid-template-columns:1fr}.hook-form .wide{grid-column:auto}.client-line{grid-template-columns:1fr;gap:2px}td.actions button{padding:3px 4px}th,td{padding:5px 3px}}
 .received-events summary{cursor:pointer}.received-events .table-wrap{max-height:300px;overflow:auto;margin-top:8px}.event-meta{font-size:11px;overflow-wrap:anywhere}.event-status{margin:6px 0;font-size:11px}
 .json-node{display:block;font:12px/1.5 Consolas,monospace;overflow-wrap:anywhere;white-space:pre-wrap}.json-branch>summary{cursor:pointer;color:#85c9f0}.json-children{margin-left:14px;padding-left:9px;border-left:1px solid #365246}.json-value{color:#c3dfec}.event-meta{min-width:180px;max-width:640px}nav a.qr-disconnected{background:#562c31;color:#ffd2d4;font-weight:700}nav a.qr-connected{color:var(--green)}nav a.qr-pending{background:#584927;color:#ffe0a2}.connection-indicator{font-weight:700;padding:8px 0}.qr-disconnected.connection-indicator{color:#ff9797}.qr-connected.connection-indicator{color:var(--green)}.qr-pending.connection-indicator{color:#ffd47d}</style><header><strong>WhatsApp MCP</strong><nav><a href="/dashboard">Resumen</a><a href="/qr">QR</a><a href="/hooks">Hooks</a><a href="/mcp-panel">MCP</a><a href="/galeria">Galer&#237;a</a></nav></header>
@@ -286,7 +426,7 @@ async function refreshConnection(){if(connectionBusy)return;connectionBusy=true;
 const when=s=>{if(!s)return '?';const v=String(s).replace(' ','T');const d=new Date(v);return Number.isNaN(d.getTime())?String(s).slice(0,16):d.toLocaleString([], {dateStyle:'short',timeStyle:'short'})};
 function noAccess(){app.innerHTML='<h1>Resumen</h1><p class="notice">No se muestran datos porque el servidor no permite esta lectura.</p>'}
 async function dashboard(){app.innerHTML=`<h1>Resumen</h1><section class="metrics" id="metrics"></section><section class="card section"><h2>Chats recientes</h2><div id="chat-list" class="chat-list"><p class="muted">Cargando...</p></div></section>`;await refreshDashboard();if(refreshTimer)clearInterval(refreshTimer);refreshTimer=setInterval(()=>refreshDashboard(),30000)}
-async function refreshDashboard(){if(refreshBusy||!document.querySelector('#metrics'))return;refreshBusy=true;const expanded=new Set([...document.querySelectorAll('.chat-row[open]')].map(e=>e.dataset.chatId));const scrollY=window.scrollY;try{const [counts,chats]=await Promise.all([req('/api/dashboard'),req('/api/recent-chats?limit=20')]);document.querySelector('#metrics').innerHTML=[['Chats',counts.chats],['Mensajes',counts.messages],['Ficheros',counts.files],['Multimedia',counts.media]].map(x=>`<div class="card metric-card"><div class="muted">${x[0]}</div><div class="metric">${x[1]}</div></div>`).join('');const list=document.querySelector('#chat-list');list.innerHTML=chats.items.map(c=>`<details class="chat-row" data-chat-id="${esc(c.id)}" ${expanded.has(c.id)?'open':''}><summary><span class="chat-name">${esc(c.name)}</span><span class="chat-snippet">${esc(c.snippet)}</span><time class="chat-time">${esc(when(c.timestamp))}</time></summary><div class="chat-detail"><span class="muted">Cargando unos pocos mensajes...</span></div></details>`).join('')||'<p class="muted">No hay chats para mostrar.</p>';list.querySelectorAll('.chat-row').forEach(row=>row.addEventListener('toggle',()=>{if(row.open)loadChat(row)}));for(const row of list.querySelectorAll('.chat-row[open]'))await loadChat(row,true);window.scrollTo(0,scrollY)}catch(e){if(e.status===401||e.status===403){noAccess()}else if(document.querySelector('#chat-list'))document.querySelector('#chat-list').innerHTML='<p class="notice">No se pudo actualizar este resumen.</p>'}finally{refreshBusy=false}}
+async function refreshDashboard(){if(refreshBusy||!document.querySelector('#metrics'))return;refreshBusy=true;const expanded=new Set([...document.querySelectorAll('.chat-row[open]')].map(e=>e.dataset.chatId));const scrollY=window.scrollY;try{const [counts,chats]=await Promise.all([req('/api/dashboard'),req('/api/recent-chats?limit=20')]);document.querySelector('#metrics').innerHTML=[['Chats',counts.chats],['Mensajes',counts.messages],['Ficheros',counts.files],['Multimedia',counts.media]].map(x=>`<div class="card metric-card"><div class="muted">${x[0]}</div><div class="metric">${x[1]}</div></div>`).join('');const list=document.querySelector('#chat-list');list.innerHTML=chats.items.map(c=>`<details class="chat-row" data-chat-id="${esc(c.id)}" ${expanded.has(c.id)?'open':''}><summary><span class="chat-name">${esc(c.name)}</span><span class="chat-snippet">${c.preview_is_older?`<span class="preview-time">Contenido de ${esc(when(c.preview_timestamp))} &#183; </span>`:``}${esc(c.snippet)}</span><time class="chat-time">${c.timestamp?`${c.activity_kind==='protocol'?'Evento &#183; ':''}Actividad ${esc(when(c.timestamp))}`:``}</time></summary><div class="chat-detail"><span class="muted">Cargando unos pocos mensajes...</span></div></details>`).join('')||'<p class="muted">No hay chats para mostrar.</p>';list.querySelectorAll('.chat-row').forEach(row=>row.addEventListener('toggle',()=>{if(row.open)loadChat(row)}));for(const row of list.querySelectorAll('.chat-row[open]'))await loadChat(row,true);window.scrollTo(0,scrollY)}catch(e){if(e.status===401||e.status===403){noAccess()}else if(document.querySelector('#chat-list'))document.querySelector('#chat-list').innerHTML='<p class="notice">No se pudo actualizar este resumen.</p>'}finally{refreshBusy=false}}
 async function loadChat(row,force=false){if(row.dataset.loading==='1'||(row.dataset.loaded==='1'&&!force))return;row.dataset.loading='1';const area=row.querySelector('.chat-detail');try{const d=await req('/api/chat-messages?id='+encodeURIComponent(row.dataset.chatId));area.innerHTML=d.items.map(m=>`<div class="message-line"><span class="message-from">${esc(m.from)}</span><span class="message-text">${esc(m.text)}</span><time class="message-time">${esc(when(m.timestamp))}</time></div>`).join('')||'<span class="muted">Sin mensajes recientes.</span>';row.dataset.loaded='1'}catch(e){if(e.status===401||e.status===403)noAccess();else area.innerHTML='<span class="notice">No se pudo leer este chat.</span>'}finally{delete row.dataset.loading}}
 async function mcpPanel(){app.innerHTML=`<h1>MCP</h1><div class="mcp-grid"><aside class="card mcp-clients" aria-labelledby="mcp-client-title"><h2 id="mcp-client-title">Clientes MCP <span id="client-count"></span></h2><div id="mcp-clients" class="muted">Consultando sesiones...</div></aside><div class="mcp-main"><section class="card"><h2>Rutas MCP</h2><div id="mcp-routes" class="mcp-route muted">Consultando cat&#225;logo...</div></section><section class="card"><h2>Herramientas MCP</h2><div id="mcp-tools" class="muted">Consultando cat&#225;logo...</div></section></div></div>`;await refreshMcp();if(refreshTimer)clearInterval(refreshTimer);refreshTimer=setInterval(refreshMcp,30000)}
 async function refreshMcp(){if(refreshBusy||!document.querySelector('#mcp-clients'))return;refreshBusy=true;try{const [mcp,cat]=await Promise.all([req('/api/mcp-clients'),req('/api/mcp-catalog')]);const observable=mcp.transport==='Streamable HTTP (sesiones con estado)';document.querySelector('#client-count').textContent=observable?`(${mcp.clients.length})`:'(no observable)';const note=observable?'Sesiones registradas; no confirma conexi\u00f3n abierta.':mcp.observation;document.querySelector('#mcp-clients').innerHTML=`<div class="mcp-status muted">${esc(note)}</div>${mcp.clients.map(c=>`<div class="mcp-client" title="${esc(c.name)}${c.synthetic?' (sint&#233;tico)':''}"><b>${esc(c.name)}</b>${c.synthetic?' <span class="muted">(ejemplo)</span>':''}</div>`).join('')}`;const routes=document.querySelector('#mcp-routes'),tools=document.querySelector('#mcp-tools');if(!cat.available){routes.textContent='Cat\u00e1logo no disponible desde este panel.';tools.textContent='Cat\u00e1logo no disponible desde este panel.';return}routes.innerHTML=(cat.routes.map(r=>`<div><b>${esc(r.methods.join(' / '))}</b> <code>${esc(r.path)}</code></div>`).join('')||'<div>Este transporte no expone rutas HTTP observables.</div>')+`<div class="mcp-note">${cat.preview?'Vista previa de desarrollo; no es el servidor activo.':'Cat&#225;logo al iniciar; puede desactualizarse tras una parada inesperada.'}</div>`;tools.innerHTML=cat.tools.map(t=>`<div class="client-line"><code>${esc(t.name)}</code><span>${esc(t.description)}</span></div>`).join('')||'<p class="muted">No hay tools registradas.</p>'}catch(e){if(e.status===401||e.status===403){app.innerHTML='<h1>MCP</h1><p class="notice">No se muestran datos porque el servidor no permite esta lectura.</p>'}else{document.querySelector('#mcp-clients').textContent='No se pudo actualizar el cat\u00e1logo.'}}finally{refreshBusy=false}}
@@ -449,27 +589,70 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not {"chats", "messages"}.issubset(tables):
                     self._json({"items": []}); return
                 message_columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+                if not {"chat_jid", "timestamp"}.issubset(message_columns):
+                    self._json({"items": []}); return
+                content_expr = "m.content" if "content" in message_columns else "NULL"
                 media_expr = "m.media_type" if "media_type" in message_columns else "NULL"
-                rows = db.execute(f"""SELECT c.jid, c.name, m.timestamp, m.content, {media_expr}
+                filename_expr = "m.filename" if "filename" in message_columns else "NULL"
+                raw_expr = "m.raw_message" if "raw_message" in message_columns else "NULL"
+                media_column = "media_type" if "media_type" in message_columns else "NULL"
+                filename_column = "filename" if "filename" in message_columns else "NULL"
+                raw_column = "raw_message" if "raw_message" in message_columns else "NULL"
+                rows = db.execute(f"""SELECT c.jid, c.name, m.rowid, m.timestamp, {content_expr},
+                           {media_expr}, {filename_expr}, {raw_expr}
                     FROM chats c LEFT JOIN messages m ON m.rowid=(
                         SELECT m2.rowid FROM messages m2 WHERE m2.chat_jid=c.jid
                         ORDER BY m2.timestamp DESC, m2.rowid DESC LIMIT 1)
                     ORDER BY CASE WHEN m.timestamp IS NULL THEN 1 ELSE 0 END,
                              m.timestamp DESC, COALESCE(c.name,'') COLLATE NOCASE
                     LIMIT ?""", (limit,)).fetchall()
-            items, index = [], {}
-            for jid, name, timestamp, content, media_type in rows:
-                cid = hmac.new(_MEDIA_SECRET, f"chat:{jid}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-                index[cid] = jid
-                snippet = (content or "").strip() or ("Adjunto" if media_type else "Sin mensajes aún")
-                if len(snippet) > 160:
-                    snippet = snippet[:157].rstrip() + "…"
-                items.append({"id": cid, "name": _clean_chat_name(name, jid), "snippet": snippet,
-                              "timestamp": timestamp or ""})
-            with _MEDIA_LOCK:
-                _CHAT_INDEX.clear()
-                _CHAT_INDEX.update(index)
-            self._json({"items": items})
+            with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True, timeout=2)) as db:
+                items, index = [], {}
+                for jid, name, latest_rowid, timestamp, content, media_type, filename, raw_message in rows:
+                    cid = hmac.new(_MEDIA_SECRET, f"chat:{jid}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+                    index[cid] = jid
+                    chat_name = _chat_display_name(db, jid, name, tables)
+                    has_records = latest_rowid is not None
+                    snippet, preview_kind, raw_kind, protocol_kind = _preview_for_record(
+                        content, media_type, filename, raw_message
+                    )
+                    preview_timestamp = timestamp or ""
+                    preview_is_older = False
+                    if has_records and preview_kind == "empty":
+                        candidates = db.execute(f"""SELECT timestamp,content,{media_column},
+                                    {filename_column},{raw_column}
+                                FROM messages WHERE chat_jid=?
+                                ORDER BY timestamp DESC,rowid DESC LIMIT 100""", (jid,))
+                        for useful_time, useful_text, useful_media_type, useful_filename, useful_raw in candidates:
+                            candidate_text, candidate_kind, _, _ = _preview_for_record(
+                                useful_text, useful_media_type, useful_filename, useful_raw
+                            )
+                            if candidate_kind in {"text", "media"}:
+                                snippet, preview_kind = candidate_text, candidate_kind
+                                preview_timestamp = useful_time or ""
+                                preview_is_older = bool(snippet and preview_timestamp != (timestamp or ""))
+                                break
+                    if not has_records:
+                        snippet, preview_kind = "Sin mensajes registrados", "none"
+                    elif not snippet:
+                        snippet = _event_label(protocol_kind) if raw_kind == "protocol" else "Último registro sin texto"
+                        preview_kind = "event" if raw_kind == "protocol" else "empty"
+                        preview_timestamp = timestamp or ""
+                    if len(snippet) > 160:
+                        snippet = snippet[:157].rstrip() + "…"
+                    items.append({
+                        "id": cid, "name": chat_name, "snippet": snippet,
+                        "timestamp": timestamp or "", "activity_timestamp": timestamp or "",
+                        "preview_timestamp": preview_timestamp,
+                        "preview_is_older": preview_is_older,
+                        "preview_kind": preview_kind,
+                        "activity_kind": raw_kind,
+                        "has_messages": has_records,
+                    })
+                with _MEDIA_LOCK:
+                    _CHAT_INDEX.clear()
+                    _CHAT_INDEX.update(index)
+                self._json({"items": items})
         except sqlite3.Error:
             self._json({"error": "No se pudo leer el resumen de chats."}, 500)
 
@@ -488,15 +671,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not required.issubset(columns):
                     self._json({"items": []}); return
                 media_expr = "media_type" if "media_type" in columns else "NULL"
-                rows = db.execute(f"""SELECT timestamp,content,is_from_me,{media_expr}
+                filename_expr = "filename" if "filename" in columns else "NULL"
+                raw_expr = "raw_message" if "raw_message" in columns else "NULL"
+                rows = db.execute(f"""SELECT timestamp,content,is_from_me,{media_expr},
+                                {filename_expr},{raw_expr}
                     FROM messages WHERE chat_jid=? ORDER BY timestamp DESC,rowid DESC LIMIT 5""", (jid,)).fetchall()
             items = []
-            for timestamp, content, is_from_me, media_type in reversed(rows):
-                text = (content or "").strip() or ("Adjunto" if media_type else "Mensaje")
+            for timestamp, content, is_from_me, media_type, filename, raw_message in reversed(rows):
+                text, kind, raw_kind, protocol_kind = _preview_for_record(
+                    content, media_type, filename, raw_message
+                )
+                if not text:
+                    text = _event_label(protocol_kind) if raw_kind == "protocol" else "Registro sin texto"
                 if len(text) > 180:
                     text = text[:177].rstrip() + "…"
-                items.append({"timestamp": timestamp or "", "text": text,
-                              "from": "Tú" if is_from_me else "Chat"})
+                items.append({
+                    "timestamp": timestamp or "",
+                    "text": text,
+                    "from": "Evento" if kind == "empty" and raw_kind == "protocol" else "Tú" if is_from_me else "Chat",
+                    "kind": "event" if kind == "empty" and raw_kind == "protocol" else kind,
+                })
             self._json({"items": items})
         except sqlite3.Error:
             self._json({"error": "No se pudo leer el chat."}, 500)

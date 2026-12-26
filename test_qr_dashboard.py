@@ -32,6 +32,8 @@ class DashboardRoutesTests(unittest.TestCase):
             db.execute("""CREATE TABLE messages(
                 id TEXT,chat_jid TEXT,content TEXT,timestamp TEXT,is_from_me INTEGER,
                 media_type TEXT,filename TEXT,raw_message BLOB)""")
+            db.execute("CREATE TABLE contacts(jid TEXT PRIMARY KEY,name TEXT,phone_number TEXT)")
+            db.execute("CREATE TABLE lid_mappings(lid_jid TEXT PRIMARY KEY,phone_jid TEXT NOT NULL)")
             db.executemany("INSERT INTO chats VALUES(?,?,?)", [("a","A","x"),("b","B","y")])
             db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)", [
                 (str(i),"a","synthetic",f"2026-01-0{i+1} 10:00:00",0,None,None,b"") for i in range(3)])
@@ -184,6 +186,130 @@ class DashboardRoutesTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as err:
             self.request("/api/chat-messages?id=invalid")
         self.assertEqual(err.exception.code, 404)
+
+    def test_recent_chat_resolves_lid_to_contact_without_exposing_ids(self):
+        lid = "synthetic-contact@lid"
+        phone_jid = "15550001111@s.whatsapp.net"
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.execute("INSERT INTO chats VALUES(?,?,?)", (lid, lid, "ignored"))
+            db.execute("INSERT INTO contacts VALUES(?,?,?)", (phone_jid, "Synthetic Contact", "15550001111"))
+            db.execute("INSERT INTO lid_mappings VALUES(?,?)", (lid, phone_jid))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                       ("lid-message", lid, "synthetic preview", "2027-02-01 10:00:00", 0, None, None, b""))
+            db.commit()
+        _, body, _ = self.request("/api/recent-chats?limit=20")
+        items = json.loads(body)["items"]
+        resolved = next(item for item in items if item["name"] == "Synthetic Contact")
+        self.assertEqual(resolved["snippet"], "synthetic preview")
+        self.assertNotIn(lid, body.decode())
+        self.assertNotIn(phone_jid, body.decode())
+        self.assertNotIn("15550001111", body.decode())
+
+    def test_verified_phone_is_used_only_when_contact_name_is_unavailable(self):
+        lid = "synthetic-phone@lid"
+        phone_jid = "15550002222@s.whatsapp.net"
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.execute("INSERT INTO chats VALUES(?,?,?)", (lid, lid, "ignored"))
+            db.execute("INSERT INTO contacts VALUES(?,?,?)", (phone_jid, "", "15550002222"))
+            db.execute("INSERT INTO lid_mappings VALUES(?,?)", (lid, phone_jid))
+            db.commit()
+        _, body, _ = self.request("/api/recent-chats?limit=20")
+        item = next(item for item in json.loads(body)["items"] if "número verificado" in item["name"])
+        self.assertEqual(item["name"], "Contacto · número verificado 15550002222")
+        self.assertNotIn(lid, body.decode())
+        self.assertNotIn(phone_jid, body.decode())
+
+    def test_unresolved_lid_and_empty_chat_use_nonmisleading_fallbacks(self):
+        lid = "synthetic-unresolved@lid"
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.execute("INSERT INTO chats VALUES(?,?,?)", (lid, lid, "ignored"))
+            db.commit()
+        _, body, _ = self.request("/api/recent-chats?limit=20")
+        item = next(item for item in json.loads(body)["items"] if item["name"] == "Contacto directo")
+        self.assertEqual(item["snippet"], "Sin mensajes registrados")
+        self.assertEqual(item["timestamp"], "")
+        self.assertFalse(item["has_messages"])
+        self.assertNotIn(lid, body.decode())
+
+    def test_latest_protocol_events_keep_last_useful_preview_and_real_activity_time(self):
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        chat = "synthetic-events@g.us"
+        protocol = Message()
+        protocol.protocolMessage.type = 5  # HISTORY_SYNC_NOTIFICATION
+        raw_event = protocol.SerializeToString()
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.execute("INSERT INTO chats VALUES(?,?,?)", (chat, "Synthetic Event Group", "ignored"))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                       ("useful", chat, "synthetic useful text", "2027-02-01 10:00:00", 0, None, None, b""))
+            for i in range(5):
+                db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                           (f"event-{i}", chat, "", f"2027-02-01 10:0{i+1}:00", 0, None, None, raw_event))
+            db.commit()
+        _, body, _ = self.request("/api/recent-chats?limit=20")
+        card = next(item for item in json.loads(body)["items"] if item["name"] == "Synthetic Event Group")
+        self.assertEqual(card["snippet"], "synthetic useful text")
+        self.assertEqual(card["timestamp"], "2027-02-01 10:05:00")
+        self.assertEqual(card["preview_timestamp"], "2027-02-01 10:00:00")
+        self.assertTrue(card["preview_is_older"])
+        self.assertEqual(card["activity_kind"], "protocol")
+
+        _, expanded_body, _ = self.request("/api/chat-messages?id=" + card["id"])
+        expanded = json.loads(expanded_body)["items"]
+        self.assertEqual(len(expanded), 5)
+        self.assertTrue(all(item["kind"] == "event" and item["from"] == "Evento" for item in expanded))
+        self.assertTrue(all(item["text"] == "Evento de sincronización del historial" for item in expanded))
+
+    def test_latest_empty_record_keeps_previous_preview_and_media_gets_type_label(self):
+        chat = "synthetic-empty@g.us"
+        media_chat = "synthetic-media@g.us"
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.executemany("INSERT INTO chats VALUES(?,?,?)", [
+                (chat, "Synthetic Empty Group", "ignored"),
+                (media_chat, "Synthetic Media Group", "ignored"),
+            ])
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)", [
+                ("prior", chat, "synthetic prior text", "2027-02-02 10:00:00", 0, None, None, b""),
+                ("blank", chat, "", "2027-02-02 10:01:00", 0, None, None, b""),
+                ("video", media_chat, "", "2027-02-02 10:02:00", 0, "video", "clip.mp4", b""),
+            ])
+            db.commit()
+        _, body, _ = self.request("/api/recent-chats?limit=20")
+        items = json.loads(body)["items"]
+        empty = next(item for item in items if item["name"] == "Synthetic Empty Group")
+        media = next(item for item in items if item["name"] == "Synthetic Media Group")
+        self.assertEqual(empty["snippet"], "synthetic prior text")
+        self.assertEqual(empty["timestamp"], "2027-02-02 10:01:00")
+        self.assertEqual(empty["preview_timestamp"], "2027-02-02 10:00:00")
+        self.assertTrue(empty["preview_is_older"])
+        self.assertEqual(media["snippet"], "Vídeo adjunto")
+        self.assertEqual(media["preview_kind"], "media")
+
+    def test_raw_message_can_supply_text_or_media_when_columns_are_empty(self):
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        text_chat = "synthetic-raw-text@g.us"
+        image_chat = "synthetic-raw-image@g.us"
+        raw_text = Message()
+        raw_text.extendedTextMessage.text = "synthetic raw preview"
+        raw_image = Message()
+        raw_image.imageMessage.width = 12
+        raw_image.imageMessage.height = 9
+        with closing(sqlite3.connect(self.store / "messages.db")) as db:
+            db.executemany("INSERT INTO chats VALUES(?,?,?)", [
+                (text_chat, "Synthetic Raw Text", "ignored"),
+                (image_chat, "Synthetic Raw Image", "ignored"),
+            ])
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)", [
+                ("raw-text", text_chat, "", "2027-02-03 10:00:00", 0, None, None, raw_text.SerializeToString()),
+                ("raw-image", image_chat, "", "2027-02-03 10:01:00", 0, None, None, raw_image.SerializeToString()),
+            ])
+            db.commit()
+        _, body, _ = self.request("/api/recent-chats?limit=20")
+        items = json.loads(body)["items"]
+        text = next(item for item in items if item["name"] == "Synthetic Raw Text")
+        image = next(item for item in items if item["name"] == "Synthetic Raw Image")
+        self.assertEqual(text["snippet"], "synthetic raw preview")
+        self.assertEqual(image["snippet"], "Imagen adjunta")
+        self.assertEqual(image["preview_kind"], "media")
 
     def test_mcp_client_api_is_compact_and_does_not_expose_session_id(self):
         qr.mcp_client_registry.sync_sessions(str(self.store / "messages.db"), {
