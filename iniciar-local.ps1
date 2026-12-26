@@ -1,4 +1,4 @@
-param([switch]$Supervised)
+param([switch]$Supervised, [ValidateRange(1,65535)][int]$QrPort = 8765)
 # Wapp MCP native Windows launcher. No Docker. All endpoints are localhost-only.
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -6,7 +6,7 @@ $py = Join-Path $root '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $py)) { throw 'Create the local Python environment first.' }
 $store = Join-Path $root 'whatsapp-mcp-server\store'
 New-Item -ItemType Directory -Force -Path $store | Out-Null
-foreach ($port in 8001,8080,8765) {
+foreach ($port in 8001,8080,$QrPort) {
     if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { throw "Port $port is already occupied; nothing started." }
 }
 $env:WHATSAPP_STORE_DIR = $store
@@ -16,7 +16,7 @@ $env:FASTMCP_PORT = '8001'
 $env:WHATSAPP_CONTROL_HOST = '127.0.0.1'
 $env:WHATSAPP_CONTROL_PORT = '8080'
 $env:WHATSAPP_CONTROL_URL = 'http://127.0.0.1:8080/api'
-$env:WHATSAPP_QR_PORT = '8765'
+$env:WHATSAPP_QR_PORT = [string]$QrPort
 $env:WHATSAPP_LOCAL_LOG = Join-Path $store 'mcp-local.log'
 if ($Supervised) {
     Add-Type -TypeDefinition @"
@@ -82,7 +82,7 @@ for ($i=0; $i -lt 10; $i++) {
 if (-not $bridgeReady) { throw 'WhatsApp bridge control API could not be verified on 8080' }
 $qr = Start-Process -FilePath $py -ArgumentList @('-u','-B','qr-server.py') -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput (Join-Path $store 'qr-local.log') -RedirectStandardError (Join-Path $store 'qr-local.err.log') -PassThru
 'Local MCP: http://127.0.0.1:8001/mcp'
-'Local pairing page: http://127.0.0.1:8765/'
+"Local pairing page: http://127.0.0.1:$QrPort/"
 "MCP PID $($mcp.Id); QR PID $($qr.Id)"
 $state | Select-Object paired,connected,login_in_progress | ConvertTo-Json -Compress
 
