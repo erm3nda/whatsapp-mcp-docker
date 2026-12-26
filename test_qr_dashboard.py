@@ -673,19 +673,38 @@ class DashboardRoutesTests(unittest.TestCase):
         _, body, _ = self.request("/api/hooks")
         self.assertNotIn(hook_id, {x["id"] for x in json.loads(body)})
 
-    def test_live_hook_monitor_roundtrip_full_payload_and_multiple_events(self):
+    def test_hooks_live_separates_real_event_stream_subscriptions_and_original_json(self):
         path = str(self.store / "messages.db")
-        _, html, _ = self.request("/hooks")
-        self.assertIn(b'id="received-events"', html)
-        self.assertIn(b'new WebSocket', html)
-        self.assertIn(b'/hooks/test', html)
+        _, admin, _ = self.request("/hooks")
+        admin_source=admin.decode()
+        hooks_start=admin_source.index("async function hooks(){")
+        hooks_end=admin_source.index("async function hooksLive",hooks_start)
+        self.assertNotIn("received-events",admin_source[hooks_start:hooks_end])
+        self.assertNotIn("connectLiveEvents()",admin_source[hooks_start:hooks_end])
+        _, html, _ = self.request("/hooks-live")
+        live_source=html.decode()
+        live_start=live_source.index("async function hooksLive(){")
+        live_end=live_source.index("window.addEventListener('pagehide'",live_start)
+        live_code=live_source[live_start:live_end]
+        self.assertIn('id="live-subscriptions"',live_code)
+        self.assertIn("connectLiveEvents()",live_code)
+        ws_start=live_source.index("function connectLiveEvents(){")
+        ws_end=live_source.index("async function hooks(){",ws_start)
+        self.assertIn("new WebSocket",live_source[ws_start:ws_end])
+        self.assertIn('type="checkbox"',live_code)
+        paint_start=live_source.index("function paintLiveEvents(){")
+        paint_end=live_source.index("function connectLiveEvents(){",paint_start)
+        self.assertIn("JSON",live_source[paint_start:paint_end])
+        self.assertNotIn("hooks-list-body",live_code)
+        self.assertNotIn("schedulePeriodicRefresh",live_code)
+        self.assertIn("liveRows.filter(e=>liveSelected.has(e.event_name))",live_source)
+        self.assertIn("liveRows.unshift(item)",live_source)
+        self.assertNotIn("location.reload",live_code)
         payload = {"event": "message.received", "message_type": "text",
                    "message_id": "private-message-id", "phone": "private-phone",
                    "text": "synthetic message", "nested": {"array": [1, {"ok": True}] }}
-        # No subscribers: receive without persisting or dispatching.
+        # Webhook test payloads never enter the real-event stream.
         self.request("/api/hooks/test", "POST", payload)
-        self.request("/api/hooks", "POST", {"event_name":"message.received",
-                      "url": self.base + "/api/hooks/test", "enabled": True})
         def connect_ws():
             sock = socket.create_connection(("127.0.0.1", self.server.server_port), timeout=3)
             request = ("GET /api/hooks/live HTTP/1.1\r\n"
@@ -701,15 +720,19 @@ class DashboardRoutesTests(unittest.TestCase):
             self.assertIn(b"101 Switching Protocols", response)
             self.assertIn(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", response)
             return sock
-        with connect_ws() as first, connect_ws() as second:
-            # There is no replay of the previously received event.
+        key=b"fixture-live-key"
+        with patch.object(qr,"_LIVE_EVENT_KEY",key),connect_ws() as first,connect_ws() as second:
             first.settimeout(0.25)
             with self.assertRaises(socket.timeout):
                 first.recv(1)
             first.settimeout(3)
-            self.assertEqual(dashboard_hooks.enqueue(path, "message.received", payload, "event-2"), 1)
-            self.assertTrue(dashboard_hooks.deliver_one(path))
-            self.assertFalse(dashboard_hooks.deliver_one(path))
+            packet={"event_name":"message.received","details":payload,"sent_at":time.time()}
+            raw=json.dumps(packet,separators=(",",":")).encode()
+            signature=__import__("hmac").new(key,raw,__import__("hashlib").sha256).hexdigest()
+            req=urllib.request.Request(self.base+"/api/internal/live-event",data=raw,method="POST",
+                headers={"Content-Type":"application/json","X-Wapp-Live-Signature":signature})
+            with urllib.request.urlopen(req) as response:
+                self.assertEqual(response.status,202)
             for sock in (first, second):
                 opcode, size = qr._read_exact(sock, 2)
                 self.assertEqual(opcode, 0x81)
@@ -718,8 +741,8 @@ class DashboardRoutesTests(unittest.TestCase):
                 data = qr._read_exact(sock, size)
                 self.assertEqual(json.loads(data)["event_name"], "message.received")
                 self.assertEqual(json.loads(data)["details"], payload)
-            next_payload={**payload,"text":"second synthetic message"}
-            self.request("/hooks/test", "POST", next_payload)
+            next_payload={**payload,"event":"message.sent"}
+            qr._broadcast_live_event("message.sent",next_payload,time.time())
             for sock in (first,second):
                 opcode,size=qr._read_exact(sock,2)
                 self.assertEqual(opcode,0x81)
@@ -731,6 +754,11 @@ class DashboardRoutesTests(unittest.TestCase):
         with dashboard_hooks.connect(path) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM webhook_outbox").fetchone()[0], 0)
             self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='webhook_received_events'").fetchone())
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            req=urllib.request.Request(self.base+"/api/internal/live-event",data=raw,method="POST",
+                headers={"Content-Type":"application/json","X-Wapp-Live-Signature":"0"*64})
+            urllib.request.urlopen(req)
+        self.assertEqual(err.exception.code,403)
         with self.assertRaises(urllib.error.HTTPError) as err:
             self.request("/api/hooks/test", "POST", {"event": "not-a-real-event"})
         self.assertEqual(err.exception.code, 400)

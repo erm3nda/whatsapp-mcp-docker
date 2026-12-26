@@ -93,6 +93,20 @@ class BridgeWebhookTests(unittest.TestCase):
         text,kind,name=bridge._extract(message)
         self.assertEqual((text,kind,name),("fixture caption","document","original-fixture.png"))
 
+    def test_live_event_forwarding_is_signed_local_and_non_blocking_caller_api(self):
+        key=b"fixture-live-key"
+        with patch.object(bridge,"LIVE_EVENT_URL","http://127.0.0.1:8765/api/internal/live-event"), \
+             patch.object(bridge,"LIVE_EVENT_KEY",key), \
+             patch("whatsapp_bridge.urllib.request.urlopen") as post:
+            post.return_value.__enter__.return_value.read.return_value=b""
+            bridge._forward_live_event("message.received",{"text":"fixture only"})
+            request=post.call_args.args[0]
+            import hashlib,hmac
+            expected=hmac.new(key,request.data,hashlib.sha256).hexdigest()
+            self.assertEqual(request.get_header("X-wapp-live-signature"),expected)
+            self.assertEqual(request.full_url,"http://127.0.0.1:8765/api/internal/live-event")
+            self.assertIn(b"fixture only",request.data)
+
     def test_history_sync_does_not_bulk_download_existing_attachments(self):
         message=bridge.WAMessage()
         message.imageMessage.SetInParent()

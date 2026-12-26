@@ -10,12 +10,15 @@ Everything runs inside the MCP server process — one language, one container.
 """
 import json
 import ipaddress
+import hashlib
+import hmac
 import os
 import re
 import sqlite3
 import threading
 import time
 import traceback
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import dashboard_hooks
@@ -45,6 +48,8 @@ os.makedirs(STORE_DIR, exist_ok=True)
 MESSAGES_DB_PATH = os.path.join(STORE_DIR, "messages.db")
 SESSION_DB_PATH = os.path.join(STORE_DIR, "session.db")
 CONTROL_PORT = int(os.environ.get("WHATSAPP_CONTROL_PORT", "8080"))
+LIVE_EVENT_URL = os.environ.get("WHATSAPP_LIVE_EVENT_URL", "").strip()
+LIVE_EVENT_KEY = os.environ.get("WHATSAPP_LIVE_EVENT_KEY", "").strip().encode("utf-8")
 WEBHOOK_URL = os.environ.get("WHATSAPP_WEBHOOK_URL", "").strip()
 WEBHOOK_API_KEY = os.environ.get("WHATSAPP_WEBHOOK_API_KEY", "").strip()
 _webhook_wakeup = threading.Event()
@@ -131,6 +136,42 @@ def _emit_event(event_name, payload, dedupe_key):
             _webhook_wakeup.set()
     except Exception as exc:
         print(f"[bridge] event enqueue failed ({type(exc).__name__})", flush=True)
+    if LIVE_EVENT_URL and LIVE_EVENT_KEY:
+        threading.Thread(
+            target=_forward_live_event,
+            args=(event_name, payload),
+            daemon=True,
+        ).start()
+
+
+def _forward_live_event(event_name, payload):
+    """Forward real bridge events to the local UI without blocking reception."""
+    packet = json.dumps({
+        "event_name": event_name,
+        "details": payload,
+        "sent_at": time.time(),
+    }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(LIVE_EVENT_KEY, packet, hashlib.sha256).hexdigest()
+    request = urllib.request.Request(
+        LIVE_EVENT_URL,
+        data=packet,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Wapp-Live-Signature": signature,
+        },
+    )
+    for delay in (0, 0.25, 0.75):
+        if delay:
+            time.sleep(delay)
+        try:
+            with urllib.request.urlopen(request, timeout=1.5) as response:
+                response.read(64)
+            return
+        except Exception:
+            # The dashboard can start after the bridge; missing UI delivery
+            # must never block persistence or webhook enqueueing.
+            continue
 
 
 def _ts_to_str(ts) -> str:

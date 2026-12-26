@@ -17,6 +17,8 @@ $env:WHATSAPP_CONTROL_HOST = '127.0.0.1'
 $env:WHATSAPP_CONTROL_PORT = '8080'
 $env:WHATSAPP_CONTROL_URL = 'http://127.0.0.1:8080/api'
 $env:WHATSAPP_QR_PORT = [string]$QrPort
+$env:WHATSAPP_LIVE_EVENT_KEY = [guid]::NewGuid().ToString('N')
+$env:WHATSAPP_LIVE_EVENT_URL = "http://127.0.0.1:$QrPort/api/internal/live-event"
 $env:WHATSAPP_LOCAL_LOG = Join-Path $store 'mcp-local.log'
 if ($Supervised) {
     Add-Type -TypeDefinition @"
