@@ -58,6 +58,31 @@ class BridgeWebhookTests(unittest.TestCase):
         self.assertEqual(payload["message_id"], "synthetic-id")
         self.assertFalse(payload["is_from_me"])
 
+    def test_auto_image_download_is_disabled_by_default_and_persisted_setting_is_read(self):
+        self.assertFalse(bridge._auto_download_images())
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("CREATE TABLE panel_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            db.execute("INSERT INTO panel_settings VALUES('auto_download_media','1')")
+            db.commit()
+        self.assertTrue(bridge._auto_download_images())
+
+    def test_auto_image_download_dispatches_only_after_enabled_fixture_message(self):
+        image=bridge.WAMessage()
+        image.imageMessage.SetInParent()
+        jid=bridge.build_jid("456","s.whatsapp.net")
+        event=SimpleNamespace(Message=image,Info=SimpleNamespace(
+            MessageSource=SimpleNamespace(Chat=jid,Sender=jid,IsGroup=False,IsFromMe=False),
+            ID="fixture-image",Timestamp=2,Pushname="Fixture"))
+        with patch.object(bridge,"_auto_download_images",return_value=False), \
+             patch("whatsapp_bridge.threading.Thread") as thread:
+            bridge._handle_message(None,event)
+            thread.assert_not_called()
+        with patch.object(bridge,"_auto_download_images",return_value=True), \
+             patch("whatsapp_bridge.threading.Thread") as thread:
+            bridge._handle_message(None,event)
+            thread.assert_called_once()
+            self.assertEqual(thread.call_args.kwargs["target"],bridge.download_media)
+
 
 if __name__ == "__main__":
     unittest.main()

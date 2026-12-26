@@ -64,9 +64,22 @@ $mcp = Start-Process -FilePath $py -ArgumentList @('-u','-B','main.py') -Working
 $ready = $false
 for ($i=0; $i -lt 30; $i++) {
     if ($mcp.HasExited) { throw "MCP exited; inspect $store\mcp-local.err.log" }
-    try { $state = Invoke-RestMethod 'http://127.0.0.1:8080/api/status' -TimeoutSec 2; $ready=$true; break } catch { Start-Sleep -Seconds 1 }
+    $probe = $null
+    try {
+        $probe = [System.Net.Sockets.TcpClient]::new()
+        $connect = $probe.ConnectAsync('127.0.0.1',8001)
+        if ($connect.Wait(1000) -and $probe.Connected) { $ready=$true }
+    } catch { } finally { if ($probe) { $probe.Dispose() } }
+    if ($ready) { break }
+    Start-Sleep -Seconds 1
 }
-if (-not $ready) { throw 'Control API could not be verified' }
+if (-not $ready) { throw 'MCP Streamable HTTP did not listen on 127.0.0.1:8001' }
+$bridgeReady = $false
+for ($i=0; $i -lt 10; $i++) {
+    try { $state = Invoke-RestMethod 'http://127.0.0.1:8080/api/status' -TimeoutSec 2; $bridgeReady=$true; break }
+    catch { Start-Sleep -Seconds 1 }
+}
+if (-not $bridgeReady) { throw 'WhatsApp bridge control API could not be verified on 8080' }
 $qr = Start-Process -FilePath $py -ArgumentList @('-u','-B','qr-server.py') -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput (Join-Path $store 'qr-local.log') -RedirectStandardError (Join-Path $store 'qr-local.err.log') -PassThru
 'Local MCP: http://127.0.0.1:8001/mcp'
 'Local pairing page: http://127.0.0.1:8765/'

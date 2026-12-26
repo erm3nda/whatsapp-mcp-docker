@@ -90,8 +90,19 @@ class DashboardRoutesTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn("text/html", ctype)
             self.assertIn(b"WhatsApp MCP", body)
+        _,page,_=self.request("/dashboard")
+        self.assertEqual(page.count(b"<style>"),1)
+        self.assertEqual(page.count(b"<header>"),1)
+        links=[b"href=\"/"+name+b"\"" for name in
+               (b"dashboard",b"chats",b"mensajes",b"contactos",b"galeria",
+                b"mcp-panel",b"hooks",b"configuracion",b"qr")]
+        self.assertTrue(all(link in page for link in links))
+        self.assertLess(page.index(b"href=\"/galeria\""),page.index(b"href=\"/mcp-panel\""))
         _, body, _ = self.request("/api/dashboard")
-        self.assertEqual(json.loads(body), {"chats":2,"messages":3,"files":25,"media":25})
+        counts=json.loads(body)
+        self.assertEqual({k:counts[k] for k in ("chats","messages","files","media")},
+                         {"chats":2,"messages":3,"files":25,"media":25})
+        self.assertEqual(len(counts["message_activity"]),7)
         _, body, _ = self.request("/api/gallery?page=0&type=image")
         first = json.loads(body)
         self.assertEqual((len(first["items"]), first["total"], first["more"]), (24,25,True))
@@ -103,6 +114,49 @@ class DashboardRoutesTests(unittest.TestCase):
         self.assertEqual(err.exception.code, 404)
         with self.assertRaises(urllib.error.HTTPError):
             self.request("/media/../messages.db")
+
+    def test_paginated_information_routes_and_persistent_download_setting(self):
+        for route in ("/chats","/mensajes","/contactos","/configuracion"):
+            status,page,ctype=self.request(route)
+            self.assertEqual((status,ctype),(200,"text/html"))
+            self.assertIn(b"pushState",page)
+        _,body,_=self.request("/api/chats?page=0&size=1")
+        chats=json.loads(body)
+        self.assertEqual((chats["total"],len(chats["items"]),chats["more"]),(2,1,True))
+        _,body,_=self.request("/api/messages?page=0&size=2")
+        self.assertEqual((json.loads(body)["total"],len(json.loads(body)["items"])),(3,2))
+        _,body,_=self.request("/api/contacts?page=0&size=2")
+        self.assertEqual(json.loads(body)["total"],0)
+        _,body,_=self.request("/api/settings")
+        self.assertFalse(json.loads(body)["auto_download_media"])
+        self.request("/api/settings",method="PUT",body={"auto_download_media":True})
+        _,body,_=self.request("/api/settings")
+        self.assertTrue(json.loads(body)["auto_download_media"])
+        with self.assertRaises(urllib.error.HTTPError):
+            self.request("/api/settings",method="PUT",body={"auto_download_media":"yes"})
+
+    def test_manual_gallery_download_is_fixture_only_and_refreshes_to_available(self):
+        with closing(sqlite3.connect(self.store/"messages.db")) as db:
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                       ("fixture-image","a","A caption","2026-03-01 09:00:00",0,"video","manual-fixture.mp4",b""))
+            db.commit()
+        _,body,_=self.request("/api/gallery?page=0&type=video")
+        item=json.loads(body)["items"][0]
+        self.assertFalse(item["available"])
+        self.assertEqual(item["caption"],"A caption")
+        self.assertRegex(item["download_id"],r"^[a-f0-9]{64}$")
+        def fake_download(message_id,chat_jid):
+            self.assertEqual((message_id,chat_jid),("fixture-image","a"))
+            (self.store/"a").mkdir(exist_ok=True)
+            (self.store/"a"/"manual-fixture.mp4").write_bytes(b"fixture video")
+            return {"success":True}
+        with patch.object(qr,"_request_media_download",side_effect=fake_download) as download:
+            status,body,_=self.request("/api/media/download",method="POST",body={"id":item["download_id"]})
+            self.assertEqual(status,200)
+            self.assertTrue(json.loads(body)["success"])
+            download.assert_called_once()
+        _,body,_=self.request("/api/gallery?page=0&type=video")
+        self.assertTrue(json.loads(body)["items"][0]["available"])
 
     def test_mcp_catalog_unavailable_and_separate_protocol_path(self):
         _, body, _ = self.request("/api/mcp-catalog")

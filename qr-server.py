@@ -55,6 +55,7 @@ _VISIBLE_SUFFIXES = {
 _MEDIA_SECRET = secrets.token_bytes(32)
 _MEDIA_INDEX = {}
 _CHAT_INDEX = {}
+_DOWNLOAD_INDEX = {}
 _MEDIA_LOCK = threading.Lock()
 _MEDIA_EXTENSIONS = {
     "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
@@ -341,6 +342,14 @@ def _bridge_post(path):
     except Exception as e:
         return 502, json.dumps({"success": False, "message": str(e)}).encode()
 
+
+def _request_media_download(message_id, chat_jid):
+    data=json.dumps({"message_id":message_id,"chat_jid":chat_jid}).encode()
+    req=urllib.request.Request(CONTROL_URL+"/media/download",data=data,method="POST",
+        headers={"Content-Type":"application/json"})
+    with urllib.request.urlopen(req,timeout=60) as response:
+        return json.load(response)
+
 def tail_logs():
     # In native mode, follow the private local process log instead of Docker.
     log_path = os.environ.get("WHATSAPP_LOCAL_LOG")
@@ -411,23 +420,26 @@ label{display:grid;gap:3px}.row{display:flex;gap:7px;align-items:center;flex-wra
 @media(max-width:720px){.chat-time{white-space:normal;max-width:110px}header{display:block}nav{margin-top:5px}.hook-form{grid-template-columns:repeat(2,minmax(0,1fr))}.hook-form .wide{grid-column:1/-1}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.chat-row summary{grid-template-columns:minmax(0,1fr) auto}.chat-snippet{grid-column:1/-1;grid-row:2}.chat-time{grid-column:2;grid-row:1}.tiles{grid-template-columns:repeat(auto-fill,minmax(135px,1fr))}.mcp-grid{grid-template-columns:minmax(0,1fr)}.mcp-clients{grid-column:1;grid-row:1}.mcp-main{grid-column:1;grid-row:2}}
 @media(max-width:420px){main{padding:0 8px}.hook-form{grid-template-columns:1fr}.hook-form .wide{grid-column:auto}.client-line{grid-template-columns:1fr;gap:2px}td.actions button{padding:3px 4px}th,td{padding:5px 3px}}
 .received-events summary{cursor:pointer}.received-events .table-wrap{max-height:300px;overflow:auto;margin-top:8px}.event-meta{font-size:11px;overflow-wrap:anywhere}.event-status{margin:6px 0;font-size:11px}
-.json-node{display:block;font:12px/1.5 Consolas,monospace;overflow-wrap:anywhere;white-space:pre-wrap}.json-branch>summary{cursor:pointer;color:#85c9f0}.json-children{margin-left:14px;padding-left:9px;border-left:1px solid #365246}.json-value{color:#c3dfec}.event-meta{min-width:180px;max-width:640px}nav a.qr-disconnected{background:#562c31;color:#ffd2d4;font-weight:700}nav a.qr-connected{color:var(--green)}nav a.qr-pending{background:#584927;color:#ffe0a2}.connection-indicator{font-weight:700;padding:8px 0}.qr-disconnected.connection-indicator{color:#ff9797}.qr-connected.connection-indicator{color:var(--green)}.qr-pending.connection-indicator{color:#ffd47d}</style><header><strong>WhatsApp MCP</strong><nav><a href="/dashboard">Resumen</a><a href="/qr">QR</a><a href="/hooks">Hooks</a><a href="/mcp-panel">MCP</a><a href="/galeria">Galer&#237;a</a></nav></header>
+.json-node{display:block;font:12px/1.5 Consolas,monospace;overflow-wrap:anywhere;white-space:pre-wrap}.json-branch>summary{cursor:pointer;color:#85c9f0}.json-children{margin-left:14px;padding-left:9px;border-left:1px solid #365246}.json-value{color:#c3dfec}.event-meta{min-width:180px;max-width:640px}nav a.qr-disconnected{background:#562c31;color:#ffd2d4;font-weight:700}nav a.qr-connected{color:var(--green)}nav a.qr-pending{background:#584927;color:#ffe0a2}.connection-indicator{font-weight:700;padding:8px 0}.qr-disconnected.connection-indicator{color:#ff9797}.qr-connected.connection-indicator{color:var(--green)}.qr-pending.connection-indicator{color:#ffd47d}
+ nav{width:100%;align-items:center}nav .nav-spacer{flex:1}nav .nav-group{display:flex;gap:4px;flex-wrap:wrap;align-items:center}.nav-link{white-space:nowrap}.qr-indicator{display:inline-block;width:9px;height:9px;border-radius:50%;background:#a2a9a4;margin-right:5px;vertical-align:1px}.qr-connected .qr-indicator{background:#57d68d;box-shadow:0 0 7px #57d68d}.qr-pending .qr-indicator{background:#ffcb66;box-shadow:0 0 7px #ffcb66}.qr-disconnected .qr-indicator{background:#ff6b6b;box-shadow:0 0 7px #ff6b6b}.chart-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}.chart-card{padding:8px 10px;margin:0}.chart-card svg{display:block;width:100%;height:62px}.chart-label{font-size:11px;color:var(--muted)}.list-table{width:100%}.list-table td{padding:7px 5px}.toggle-setting{display:flex;align-items:center;gap:8px}.gallery-caption{margin-top:5px;color:#d4e0d6;overflow-wrap:anywhere}.gallery-card{min-height:100%}.small-note{font-size:11px;color:var(--muted)}@media(max-width:720px){.chart-grid{grid-template-columns:1fr}}
+</style><header><strong>WhatsApp MCP</strong><nav><span class="nav-group"><a class="nav-link" href="/dashboard">Resumen</a><a class="nav-link" href="/chats">Chats</a><a class="nav-link" href="/mensajes">Mensajes</a><a class="nav-link" href="/contactos">Contactos</a><a class="nav-link" href="/galeria">Galer&#237;a</a></span><span class="nav-spacer"></span><span class="nav-group"><a class="nav-link" href="/mcp-panel">MCP</a><a class="nav-link" href="/hooks">Hooks</a><a class="nav-link" href="/configuracion">Configuraci&#243;n</a><a class="nav-link qr-ind-link" href="/qr"><span class="qr-indicator" aria-hidden="true"></span><span class="qr-label" aria-live="polite">QR</span></a></span></nav></header>
 <main id="app"><p class="muted">Cargando panel local...</p></main>
 <script>
-const app=document.querySelector('#app'), path=location.pathname;
+const app=document.querySelector('#app');let path=location.pathname;
 if(path==='/mcp-panel')document.documentElement.classList.add('mcp-view');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const req=async(url,opt={})=>{let r=await fetch(url,{cache:'no-store',...opt});let d=await r.json();if(!r.ok){let e=Error(d.error||'Error');e.status=r.status;throw e}return d};
-document.querySelectorAll('nav a').forEach(a=>{if(a.getAttribute('href')===path||path==='/')a.classList.add('active')});
+function markNav(){document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.getAttribute('href')===path||(path==='/'&&a.getAttribute('href')==='/dashboard')))}
+document.querySelectorAll('nav a').forEach(a=>a.addEventListener('click',e=>{if(e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;e.preventDefault();navigate(a.getAttribute('href'))}));
   let refreshTimer=null, refreshBusy=false, refreshVisibilityHandler=null;
   let hooksRefreshBusy=false, hookListSignature='', hookEventsSignature='';
 let connectionBusy=false;
-async function refreshConnection(){if(connectionBusy)return;connectionBusy=true;try{const st=await req('/api/connection');const state=!st.available?'No disponible':st.connected?'Conectado':st.login_in_progress?'Vinculando':st.paired?'Vinculado, desconectado':'Sin vincular';const cls=st.connected?'qr-connected':st.login_in_progress?'qr-pending':'qr-disconnected';const link=document.querySelector('nav a[href="/qr"]');if(link){link.classList.remove('qr-connected','qr-pending','qr-disconnected');link.classList.add(cls);link.textContent='QR · '+state;link.title=state}const badge=document.querySelector('#connection-state');if(badge){badge.className='connection-indicator '+cls;badge.textContent=state}const gen=document.querySelector('#gen');if(gen){gen.disabled=st.connected||st.login_in_progress;gen.textContent=st.paired?'Reconectar':'Generar QR'}const stop=document.querySelector('#stop');if(stop)stop.disabled=!st.login_in_progress;return st}catch(e){const link=document.querySelector('nav a[href="/qr"]');if(link){link.classList.add('qr-disconnected');link.textContent='QR · No disponible'}}finally{connectionBusy=false}}
+async function refreshConnection(){if(connectionBusy)return;connectionBusy=true;try{const st=await req('/api/connection');const state=!st.available?'No disponible':st.connected?'Conectado':st.login_in_progress?'Esperando escaneo':st.paired?'Vinculado, desconectado':'Sin vincular';const cls=st.connected?'qr-connected':st.login_in_progress?'qr-pending':'qr-disconnected';const link=document.querySelector('nav a[href="/qr"]');if(link){link.classList.remove('qr-connected','qr-pending','qr-disconnected');link.classList.add(cls);link.title='Estado de WhatsApp: '+state;link.setAttribute('aria-label','QR, '+state)}const badge=document.querySelector('#connection-state');if(badge){badge.className='connection-indicator '+cls;badge.textContent=state}const gen=document.querySelector('#gen');if(gen){gen.disabled=st.connected||st.login_in_progress;gen.textContent=st.paired?'Reconectar':'Generar QR'}const stop=document.querySelector('#stop');if(stop)stop.disabled=!st.login_in_progress;return st}catch(e){const link=document.querySelector('nav a[href="/qr"]');if(link){link.classList.remove('qr-connected','qr-pending');link.classList.add('qr-disconnected');link.title='Estado de WhatsApp no disponible';link.setAttribute('aria-label','QR, estado no disponible')}}finally{connectionBusy=false}}
 
 const when=s=>{if(!s)return '?';const v=String(s).replace(' ','T');const d=new Date(v);return Number.isNaN(d.getTime())?String(s).slice(0,16):d.toLocaleString([], {dateStyle:'short',timeStyle:'short'})};
 function schedulePeriodicRefresh(fn){if(refreshTimer!==null)clearInterval(refreshTimer);if(refreshVisibilityHandler)document.removeEventListener('visibilitychange',refreshVisibilityHandler);const run=()=>{if(!document.hidden)void fn()};refreshVisibilityHandler=run;document.addEventListener('visibilitychange',run);refreshTimer=setInterval(run,30000)}
 function noAccess(){app.innerHTML='<h1>Resumen</h1><p class="notice">No se muestran datos porque el servidor no permite esta lectura.</p>'}
-async function dashboard(){app.innerHTML=`<h1>Resumen</h1><section class="metrics" id="metrics"></section><section class="card section"><h2>Chats recientes</h2><div id="chat-list" class="chat-list"><p class="muted">Cargando...</p></div></section>`;await refreshDashboard();schedulePeriodicRefresh(refreshDashboard)}
+async function dashboard(){app.innerHTML=`<h1>Resumen</h1><section class="metrics" id="metrics"></section><section class="chart-grid section" id="charts"></section><section class="card section"><h2>Chats recientes</h2><div id="chat-list" class="chat-list"><p class="muted">Cargando...</p></div></section>`;await refreshDashboard();schedulePeriodicRefresh(refreshDashboard)}
 async function refreshDashboard(){
  if(refreshBusy||!document.querySelector('#metrics'))return;
  refreshBusy=true;
@@ -435,7 +447,8 @@ async function refreshDashboard(){
  const scrollY=window.scrollY;
  try{
   const [counts,chats]=await Promise.all([req('/api/dashboard'),req('/api/recent-chats?limit=20')]);
-  document.querySelector('#metrics').innerHTML=[['Chats',counts.chats],['Mensajes',counts.messages],['Ficheros',counts.files],['Multimedia',counts.media]].map(x=>`<div class="card metric-card"><div class="muted">${x[0]}</div><div class="metric">${x[1]}</div></div>`).join('');
+   document.querySelector('#metrics').innerHTML=[['Chats',counts.chats],['Mensajes',counts.messages],['Ficheros',counts.files],['Multimedia',counts.media]].map(x=>`<div class="card metric-card"><div class="muted">${x[0]}</div><div class="metric">${x[1]}</div></div>`).join('');
+   drawCharts(counts);
   const list=document.querySelector('#chat-list');
   list.innerHTML=chats.items.map(c=>`<details class="chat-row" data-chat-id="${esc(c.id)}" ${expanded.has(c.id)?'open':''}><summary><span class="chat-name">${esc(c.name)}</span><span class="chat-snippet">${c.preview_is_older?`<span class="preview-time">Contenido de ${esc(when(c.preview_timestamp))} &#183; </span>`:``}${esc(c.snippet)}</span><time class="chat-time">${c.timestamp?`${c.activity_kind==='protocol'?'Evento &#183; ':''}Actividad ${esc(when(c.timestamp))}`:``}</time></summary><div class="chat-detail"><span class="muted">Cargando unos pocos mensajes...</span></div></details>`).join('')||'<p class="muted">No hay chats para mostrar.</p>';
   list.dataset.loaded='1';
@@ -448,6 +461,7 @@ async function refreshDashboard(){
   else if(list&&!list.dataset.loaded)list.innerHTML='<p class="notice">No se pudo actualizar este resumen.</p>';
  }finally{refreshBusy=false}
 }
+function drawCharts(d){const root=document.querySelector('#charts');if(!root)return;const spark=(values,color)=>{const a=Array.isArray(values)&&values.length?values:[0,0];const max=Math.max(1,...a);const points=a.map((v,i)=>`${i*(100/Math.max(1,a.length-1))},${52-(v/max)*44}`).join(' ');return `<svg viewBox="0 0 100 58" role="img" aria-label="Actividad reciente"><polyline fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${points}"/><line x1="0" y1="54" x2="100" y2="54" stroke="#354338"/></svg>`};root.innerHTML=[['Chats',d.chat_activity,'#62d993'],['Mensajes',d.message_activity,'#79c8f1'],['Ficheros',d.file_activity,'#e7bc6c']].map(([label,series,color])=>`<section class="card chart-card"><span class="chart-label">${label} · 7 días</span>${spark(series,color)}</section>`).join('')}
 async function loadChat(row,force=false){if(row.dataset.loading==='1'||(row.dataset.loaded==='1'&&!force))return;row.dataset.loading='1';const area=row.querySelector('.chat-detail');try{const d=await req('/api/chat-messages?id='+encodeURIComponent(row.dataset.chatId));area.innerHTML=d.items.map(m=>`<div class="message-line"><span class="message-from">${esc(m.from)}</span><span class="message-text">${esc(m.text)}</span><time class="message-time">${esc(when(m.timestamp))}</time></div>`).join('')||'<span class="muted">Sin mensajes recientes.</span>';row.dataset.loaded='1'}catch(e){if(e.status===401||e.status===403)noAccess();else area.innerHTML='<span class="notice">No se pudo leer este chat.</span>'}finally{delete row.dataset.loading}}
 async function mcpPanel(){app.innerHTML=`<h1>MCP</h1><div class="mcp-grid"><aside class="card mcp-clients" aria-labelledby="mcp-client-title"><h2 id="mcp-client-title">Clientes MCP <span id="client-count"></span></h2><div id="mcp-clients" class="muted">Consultando sesiones...</div></aside><div class="mcp-main"><section class="card"><h2>Rutas MCP</h2><div id="mcp-routes" class="mcp-route muted">Consultando cat&#225;logo...</div></section><section class="card"><h2>Herramientas MCP</h2><div id="mcp-tools" class="mcp-route muted">Consultando cat&#225;logo...</div></section></div></div>`;await refreshMcp();schedulePeriodicRefresh(refreshMcp)}
 async function refreshMcp(){
@@ -460,7 +474,7 @@ async function refreshMcp(){
    const count=document.querySelector('#client-count'),list=document.querySelector('#mcp-clients');
    if(count)count.textContent=observable?`(${clients.length})`:'(no observable)';
    const note=observable?'Sesiones registradas; no confirma conexión abierta.':(mcp.observation||'Transporte MCP no observable.');
-   const html=`<div class="mcp-status muted">${esc(note)}</div>${clients.map(c=>`<div class="mcp-client" title="${esc(c.name)}${c.synthetic?' (sintético)':''}"><b>${esc(c.name)}</b>${c.synthetic?' <span class="muted">(ejemplo)</span>':''}</div>`).join('')}`;
+    const html=`<div class="mcp-status muted">${esc(note)}</div>${clients.map(c=>{const name=c.name.toLowerCase()==='opencode'?'OpenCode':c.name;return `<div class="mcp-client" title="${esc(name)}${c.synthetic?' (sintético)':''}"><b>${esc(name)}</b>${c.synthetic?' <span class="muted">(ejemplo)</span>':''}</div>`}).join('')}`;
    if(list&&list.innerHTML!==html)list.innerHTML=html;
   }
   if(catalogResult.status==='fulfilled'){
@@ -478,7 +492,9 @@ async function refreshMcp(){
  }finally{refreshBusy=false}
 }
 function galleryIcon(f){const ext=(f.name.split('.').pop()||'FILE').toUpperCase().slice(0,5);return f.kind==='document'?ext:f.kind.toUpperCase()}
-async function gallery(page=0,type='all'){let d;try{d=await req(`/api/gallery?page=${page}&type=${encodeURIComponent(type)}`)}catch(e){noAccess();return}app.innerHTML=`<h1>Galer&#237;a local</h1><div class="row"><label>Tipo <select id="type">${['all','image','video','audio','document'].map(t=>`<option value="${t}" ${t===type?'selected':''}>${t==='all'?'Todos':t}</option>`).join('')}</select></label><span class="muted">${d.total} archivos &#183; ${d.available} locales &#183; ${d.not_downloaded} no descargados &#183; p&#225;gina ${page+1}</span></div><div class="tiles">${d.items.map(f=>`<article class="card file-card"><div class="file-name">${esc(f.name)}</div><div class="file-meta">${esc(f.kind)}${f.mime_type?` &#183; ${esc(f.mime_type)}`:''}</div>${!f.available?`<div class="preview missing"><span class="file-icon">${esc(galleryIcon(f))}</span><b>No descargado localmente</b></div>`:f.kind==='image'?`<a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer"><div class="preview"><img loading="lazy" src="${esc(f.url)}" alt="${esc(f.name)}"></div></a>`:f.kind==='video'?`<div class="preview"><video controls preload="metadata" playsinline src="${esc(f.url)}"></video></div>`:f.kind==='audio'?`<audio class="audio-preview" controls preload="none" src="${esc(f.url)}"></audio>`:`<div class="preview"><span class="file-icon">${esc(galleryIcon(f))}</span></div>`}${f.available?`<div class="file-meta">${esc(f.size_label)}</div><div class="file-actions"><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">Abrir</a><a href="${esc(f.download_url)}" download="${esc(f.download_name)}">Descargar</a></div>`:`<div class="file-meta">Vista previa y apertura no disponibles</div>`}</article>`).join('')||'<p class="muted">No hay archivos para este filtro.</p>'}</div><div class="row pager"><button id="prev" ${page<=0?'disabled':''}>Anterior</button><button id="next" ${!d.more?'disabled':''}>Siguiente</button></div>`;document.querySelector('#type').onchange=e=>gallery(0,e.target.value);document.querySelector('#prev').onclick=()=>gallery(page-1,type);document.querySelector('#next').onclick=()=>gallery(page+1,type)}
+let gallerySignature='';async function gallery(page=0,type='all'){let d;try{d=await req(`/api/gallery?page=${page}&type=${encodeURIComponent(type)}`)}catch(e){noAccess();return}const signature=JSON.stringify(d);if(signature===gallerySignature&&document.querySelector('#type'))return;gallerySignature=signature;app.innerHTML=`<h1>Galer&#237;a local</h1><div class="row"><label>Tipo <select id="type">${['all','image','video','audio','document'].map(t=>`<option value="${t}" ${t===type?'selected':''}>${t==='all'?'Todos':t}</option>`).join('')}</select></label><span class="muted">${d.total} archivos &#183; ${d.available} locales &#183; ${d.not_downloaded} no descargados &#183; p&#225;gina ${page+1}</span></div><div class="tiles">${d.items.map(f=>`<article class="card file-card gallery-card"><div class="file-name">${esc(f.caption||f.name)}</div>${f.caption?`<div class="gallery-caption">${esc(f.name)}</div>`:''}<div class="file-meta">${esc(f.kind)}${f.mime_type?` &#183; ${esc(f.mime_type)}`:''}</div>${!f.available?`<div class="preview missing"><span class="file-icon">${esc(galleryIcon(f))}</span><b>No descargado localmente</b></div>`:f.kind==='image'?`<a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer"><div class="preview"><img loading="lazy" src="${esc(f.url)}" alt="${esc(f.caption||f.name)}"></div></a>`:f.kind==='video'?`<div class="preview"><video controls preload="metadata" playsinline src="${esc(f.url)}"></video></div>`:f.kind==='audio'?`<audio class="audio-preview" controls preload="none" src="${esc(f.url)}"></audio>`:`<div class="preview"><span class="file-icon">${esc(galleryIcon(f))}</span></div>`}${f.available?`<div class="file-meta">${esc(f.size_label)}</div><div class="file-actions"><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">Abrir</a><a href="${esc(f.download_url)}" download="${esc(f.download_name)}">Descargar</a></div>`:`<div class="file-meta">Vista previa y apertura no disponibles</div><button class="manual-download" data-download="${esc(f.download_id)}">Descargar</button>`}</article>`).join('')||'<p class="muted">No hay archivos para este filtro.</p>'}</div><div class="row pager"><button id="prev" ${page<=0?'disabled':''}>Anterior</button><button id="next" ${!d.more?'disabled':''}>Siguiente</button></div>`;document.querySelector('#type').onchange=e=>gallery(0,e.target.value);document.querySelector('#prev').onclick=()=>gallery(page-1,type);document.querySelector('#next').onclick=()=>gallery(page+1,type);document.querySelectorAll('.manual-download').forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent='Descargando…';try{await req('/api/media/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.download})});await gallery(page,type)}catch(e){b.disabled=false;b.textContent='Reintentar descarga';b.title=e.message}});schedulePeriodicRefresh(()=>gallery(page,type))}
+async function dataPage(kind,page=0){const names={chats:['Chats','/api/chats'],messages:['Mensajes','/api/messages'],contacts:['Contactos','/api/contacts']},[title,endpoint]=names[kind];let d;try{d=await req(`${endpoint}?page=${page}&size=20`)}catch(e){noAccess();return}const cols=kind==='chats'?['Chat','Vista previa','Actividad']:kind==='messages'?['Chat','Mensaje','Hora']:['Contacto','Teléfono'];app.innerHTML=`<h1>${title}</h1><section class="card"><div class="table-wrap"><table class="list-table"><thead><tr>${cols.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${d.items.map(x=>kind==='chats'?`<tr><td>${esc(x.name)}</td><td>${esc(x.preview)}</td><td>${esc(when(x.timestamp))}</td></tr>`:kind==='messages'?`<tr><td>${esc(x.chat)}</td><td>${esc(x.text)}</td><td>${esc(when(x.timestamp))}</td></tr>`:`<tr><td>${esc(x.name)}</td><td>${esc(x.phone||'—')}</td></tr>`).join('')||`<tr><td colspan="${cols.length}" class="muted">No hay datos.</td></tr>`}</tbody></table></div><p class="small-note">${d.total} registros · página ${page+1}</p><div class="row pager"><button id="prev" ${page<=0?'disabled':''}>Anterior</button><button id="next" ${!d.more?'disabled':''}>Siguiente</button></div></section>`;document.querySelector('#prev').onclick=()=>dataPage(kind,page-1);document.querySelector('#next').onclick=()=>dataPage(kind,page+1);schedulePeriodicRefresh(()=>dataPage(kind,page))}
+async function settings(){let d;try{d=await req('/api/settings')}catch(e){noAccess();return}app.innerHTML=`<h1>Configuración de WhatsApp MCP</h1><section class="card"><h2>Descarga multimedia</h2><label class="toggle-setting"><input id="auto-download" type="checkbox" ${d.auto_download_media?'checked':''}> Descargar imágenes automáticamente</label><p class="small-note">Desactivado por defecto. Los archivos ya descargados se muestran en Galería; los restantes conservan sus metadatos y pueden descargarse manualmente.</p><p id="settings-status" class="small-note" aria-live="polite"></p></section>`;document.querySelector('#auto-download').onchange=async e=>{const box=e.target;box.disabled=true;try{await req('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_download_media:box.checked})});document.querySelector('#settings-status').textContent='Preferencia guardada.'}catch(err){box.checked=!box.checked;document.querySelector('#settings-status').textContent='No se pudo guardar; vuelve a intentarlo.'}finally{box.disabled=false}}}
 let liveSocket=null,liveRetry=null,liveRows=[],liveCount=0;
 const liveNodes=new WeakMap();
 function jsonTree(value,key){
@@ -531,8 +547,10 @@ async function refreshHooksLists(){
  }finally{hooksRefreshBusy=false}
 }
 async function qr(){app.innerHTML=`<h1>Vincular dispositivo</h1><section class="card"><p class="qr-copy">El QR solo aparece despu&#233;s de solicitarlo. Det&#233;n pairing al terminar.</p><div class="row"><button id="gen">Generar QR</button><button id="stop" class="secondary">Detener</button></div><p id="connection-state" class="connection-indicator">Consultando estado...</p><p id="status" class="muted"></p><img id="qr" width="240" hidden alt="QR de emparejamiento"></section>`;let active=false,last='';async function tick(){if(!active)return;let c=(await (await fetch('/code',{cache:'no-store'})).text()).trim();if(c==='PAIRED'){active=false;document.querySelector('#status').textContent='Dispositivo emparejado.';document.querySelector('#qr').hidden=true;refreshConnection()}else{document.querySelector('#status').textContent=c?'C\u00f3digo disponible; se actualizar\u00e1 al rotar.':'Esperando el c\u00f3digo...';if(c&&c!==last){last=c;document.querySelector('#qr').src='/qr.png?t='+Date.now();document.querySelector('#qr').hidden=false}if(active)setTimeout(tick,1000)}}document.querySelector('#gen').onclick=async()=>{active=true;last='';let r=await req('/start',{method:'POST'});document.querySelector('#status').textContent=r.message||'Iniciando...';tick()};document.querySelector('#stop').onclick=async()=>{active=false;await req('/stop',{method:'POST'});document.querySelector('#qr').hidden=true;document.querySelector('#status').textContent='Detenido.';refreshConnection()};refreshConnection();if((await req('/api/connection')).login_in_progress){active=true;tick()}}
-refreshConnection();setInterval(refreshConnection,2500);
-({"/":dashboard,"/dashboard":dashboard,"/mcp-panel":mcpPanel,"/galeria":()=>gallery(),"/hooks":hooks,"/qr":qr}[path]||dashboard)().catch(e=>{app.innerHTML=`<h1>No se pudo cargar</h1><p class="notice">${esc(e.message)}</p>`});
+const routes={"/":dashboard,"/dashboard":dashboard,"/chats":()=>dataPage('chats'),"/mensajes":()=>dataPage('messages'),"/contactos":()=>dataPage('contacts'),"/mcp-panel":mcpPanel,"/galeria":()=>gallery(),"/hooks":hooks,"/configuracion":settings,"/qr":qr};
+async function loadRoute(){path=location.pathname;document.documentElement.classList.toggle('mcp-view',path==='/mcp-panel');markNav();if(refreshTimer!==null){clearInterval(refreshTimer);refreshTimer=null}try{await(routes[path]||dashboard)()}catch(e){app.innerHTML=`<h1>No se pudo cargar</h1><p class="notice">${esc(e.message)}</p>`}}
+function navigate(next){if(!routes[next])return;history.pushState({},'',next);void loadRoute()}
+window.addEventListener('popstate',()=>void loadRoute());refreshConnection();setInterval(refreshConnection,2500);void loadRoute();
 </script></main></html>"""
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -652,7 +670,81 @@ class Handler(http.server.BaseHTTPRequestHandler):
             messages = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] if "messages" in tables else 0
         files = [p for p in MEDIA_DIR.rglob("*") if _visible_file(p) and p != DB_PATH and not p.name.endswith(("-wal", "-shm"))]
         media = sum(p.suffix.lower() in {".jpg",".jpeg",".png",".webp",".gif",".mp4",".mov",".mkv",".webm",".ogg",".mp3",".m4a",".wav",".aac",".opus"} for p in files)
-        return {"chats": chats, "messages": messages, "files": len(files), "media": media}
+        day_keys = [(time.strftime("%Y-%m-%d", time.localtime(time.time()-86400*i))) for i in range(6,-1,-1)]
+        activity = {key:0 for key in day_keys}
+        chat_activity = {key:0 for key in day_keys}
+        file_activity = {key:0 for key in day_keys}
+        with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)) as db:
+            if "messages" in tables:
+                for day, amount in db.execute("""SELECT substr(timestamp,1,10),COUNT(*) FROM messages
+                    WHERE timestamp>=date('now','-6 day') GROUP BY substr(timestamp,1,10)"""):
+                    if day in activity: activity[day] = amount
+                for day, amount in db.execute("""SELECT substr(timestamp,1,10),COUNT(DISTINCT chat_jid) FROM messages
+                    WHERE timestamp>=date('now','-6 day') GROUP BY substr(timestamp,1,10)"""):
+                    if day in chat_activity: chat_activity[day] = amount
+                cols={r[1] for r in db.execute("PRAGMA table_info(messages)")}
+                if {"timestamp","media_type","filename"}.issubset(cols):
+                    for day, amount in db.execute("""SELECT substr(timestamp,1,10),COUNT(*) FROM messages
+                        WHERE timestamp>=date('now','-6 day') AND
+                        (COALESCE(media_type,'')<>'' OR COALESCE(filename,'')<>'')
+                        GROUP BY substr(timestamp,1,10)"""):
+                        if day in file_activity: file_activity[day] = amount
+        return {"chats": chats, "messages": messages, "files": len(files), "media": media,
+                "chat_activity":[chat_activity[k] for k in day_keys],
+                "message_activity":[activity[k] for k in day_keys],
+                "file_activity":[file_activity[k] for k in day_keys]}
+
+    def _list_page(self, query, kind):
+        try:
+            page=max(0,min(100000,int(query.get("page",["0"])[0])))
+            size=max(1,min(50,int(query.get("size",["20"])[0])))
+        except ValueError:
+            self._json({"error":"Página no válida."},400);return
+        if not DB_PATH.exists(): self._json({"items":[],"total":0,"page":page,"more":False});return
+        try:
+            with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro",uri=True,timeout=2)) as db:
+                tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if kind=="contacts":
+                    rows=db.execute("""SELECT name,phone_number FROM contacts
+                        ORDER BY COALESCE(NULLIF(name,''),phone_number,'Contacto') COLLATE NOCASE LIMIT ? OFFSET ?""",
+                        (size+1,page*size)).fetchall() if "contacts" in tables else []
+                    total=db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0] if "contacts" in tables else 0
+                    items=[{"name":n or "Contacto","phone":p or ""} for n,p in rows[:size]]
+                elif kind=="chats":
+                    rows=db.execute("""SELECT c.jid,c.name,m.content,m.timestamp FROM chats c
+                        LEFT JOIN messages m ON m.rowid=(SELECT x.rowid FROM messages x WHERE x.chat_jid=c.jid
+                        ORDER BY x.timestamp DESC,x.rowid DESC LIMIT 1)
+                        ORDER BY m.timestamp DESC LIMIT ? OFFSET ?""",(size+1,page*size)).fetchall()
+                    total=db.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
+                    items=[{"name":_chat_display_name(db,jid,name,tables),
+                            "preview":_preview_for_record(content,None,None,None)[0] if content else "Sin mensajes recientes",
+                            "timestamp":stamp or ""} for jid,name,content,stamp in rows[:size]]
+                else:
+                    rows=db.execute("""SELECT m.content,m.timestamp,m.is_from_me,c.name,c.jid
+                        FROM messages m LEFT JOIN chats c ON c.jid=m.chat_jid
+                        ORDER BY m.timestamp DESC,m.rowid DESC LIMIT ? OFFSET ?""",
+                        (size+1,page*size)).fetchall()
+                    total=db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                    items=[{"text":str(content or "")[:180],"timestamp":stamp or "",
+                            "from":"Tú" if mine else "Chat",
+                            "chat":_chat_display_name(db,jid,name,tables) if jid else (name or "Chat")}
+                           for content,stamp,mine,name,jid in rows[:size]]
+            self._json({"items":items,"total":total,"page":page,"more":(page+1)*size<total})
+        except sqlite3.Error:
+            self._json({"error":"No se pudo leer la lista."},500)
+
+    def _config(self, method):
+        with closing(sqlite3.connect(DB_PATH,timeout=2)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS panel_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            if method=="GET":
+                row=db.execute("SELECT value FROM panel_settings WHERE key='auto_download_media'").fetchone()
+                self._json({"auto_download_media":bool(row and row[0]=="1")})
+            else:
+                body=self._body();value=body.get("auto_download_media")
+                if not isinstance(value,bool): self._json({"error":"Valor no válido."},400);return
+                db.execute("""INSERT INTO panel_settings(key,value) VALUES('auto_download_media',?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value""",("1" if value else "0",))
+                db.commit();self._json({"auto_download_media":value})
 
     def _recent_chats(self, query):
         try:
@@ -802,10 +894,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if "messages" in tables:
                         columns = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
                         if {"id", "chat_jid", "media_type", "filename"}.issubset(columns):
-                            rows = db.execute("""SELECT id,chat_jid,media_type,filename FROM messages
+                            rows = db.execute("""SELECT id,chat_jid,media_type,filename,content FROM messages
                                 WHERE COALESCE(media_type,'')<>'' OR COALESCE(filename,'')<>''
                                 ORDER BY timestamp DESC""").fetchall()
-                            for message_id, chat_jid, media_type, filename in rows:
+                            for message_id, chat_jid, media_type, filename, caption in rows:
                                 category = media_type if media_type in {"image","video","audio","document","sticker"} else "document"
                                 if category == "sticker":
                                     category = "image"
@@ -834,13 +926,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     fid, cap = _media_capability(found)
                                     url = f"/media/{fid}?cap={cap}"
                                     items.append({"available": True, "name": found.name, "kind": category,
+                                        "caption":str(caption or "")[:300],
                                         "mime_type": mimetypes.guess_type(found.name)[0] or "application/octet-stream",
                                         "size_label": f"{found.stat().st_size:,} bytes",
                                         "url": url, "download_url": url + "&download=1",
                                         "download_name": found.name, "mtime": found.stat().st_mtime})
                                 elif kind == "all" or kind == category:
                                     display_name = safe_name if filename else f"Adjunto sin descargar ({media_type or 'archivo'})"
-                                    items.append({"available": False, "name": display_name,
+                                    download_id=hmac.new(_MEDIA_SECRET,f"download:{message_id}:{chat_jid}".encode(),hashlib.sha256).hexdigest()
+                                    with _MEDIA_LOCK: _DOWNLOAD_INDEX[download_id]=(message_id,chat_jid)
+                                    items.append({"available": False, "name": display_name,"caption":str(caption or "")[:300],
+                                        "download_id":download_id,
                                         "kind": category, "mime_type": mimetypes.guess_type(display_name)[0] or "application/octet-stream",
                                         "status": "No descargado localmente"})
             except sqlite3.Error:
@@ -945,6 +1041,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._gallery(query)
         elif path == "/api/recent-chats":
             self._recent_chats(query)
+        elif path == "/api/chats":
+            self._list_page(query,"chats")
+        elif path == "/api/messages":
+            self._list_page(query,"messages")
+        elif path == "/api/contacts":
+            self._list_page(query,"contacts")
+        elif path == "/api/settings":
+            self._config("GET")
         elif path == "/api/chat-messages":
             self._chat_messages(query)
         elif path == "/api/mcp-clients":
@@ -966,7 +1070,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (OSError, ValueError, RuntimeError):
                 self._json({"error":"Archivo no encontrado."},404)
         else:
-            if path in ("/", "/dashboard", "/qr", "/hooks", "/galeria", "/mcp-panel"):
+            if path in ("/", "/dashboard", "/chats", "/mensajes", "/contactos", "/qr", "/hooks", "/galeria", "/mcp-panel", "/configuracion"):
                 self._send(PAGE.encode(), "text/html; charset=utf-8")
             else:
                 self._json({"error":"No encontrado."},404)
@@ -992,6 +1096,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"id": hook_id}, 201)
             except (ValueError, KeyError) as exc: self._json({"error":str(exc)},400)
             except Exception: self._json({"error":"No se pudo guardar el webhook."},500)
+        elif path == "/api/media/download":
+            try:
+                body=self._body();download_id=body.get("id","")
+                if not isinstance(download_id,str) or not re.fullmatch(r"[a-f0-9]{64}",download_id):
+                    self._json({"error":"Archivo no disponible."},404);return
+                with _MEDIA_LOCK: target=_DOWNLOAD_INDEX.get(download_id)
+                if not target: self._json({"error":"Actualiza la lista para reintentar."},404);return
+                result=_request_media_download(*target)
+                if not result.get("success"): self._json({"error":"No se pudo descargar el archivo; puedes reintentar."},502)
+                else: self._json({"success":True})
+            except (ValueError,KeyError): self._json({"error":"Petición no válida."},400)
+            except (OSError,urllib.error.URLError): self._json({"error":"El servicio de WhatsApp no pudo descargarlo; puedes reintentar."},502)
+        elif path == "/api/settings":
+            try: self._config("PUT")
+            except (ValueError,KeyError,json.JSONDecodeError): self._json({"error":"Preferencia no válida."},400)
+            except sqlite3.Error: self._json({"error":"No se pudo guardar la preferencia."},500)
         elif path == "/start":
             try: length = int(self.headers.get("Content-Length", "0"))
             except ValueError: self._json({"error":"Content-Length no válido."},400); return
@@ -1021,6 +1141,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if origin and urllib.parse.urlsplit(origin).netloc.lower() != self.headers.get("Host", "").lower():
             self._json({"error":"Origen no permitido."},403); return
         path = urllib.parse.urlsplit(self.path).path
+        if path=="/api/settings":
+            try:self._config("PUT")
+            except (ValueError,KeyError,json.JSONDecodeError):self._json({"error":"Preferencia no válida."},400)
+            except sqlite3.Error:self._json({"error":"No se pudo guardar la preferencia."},500)
+            return
         if not path.startswith("/api/hooks/"): self._json({"error":"No encontrado."},404); return
         try: self._json({"id":dashboard_hooks.save_hook(str(DB_PATH),self._body(),urllib.parse.unquote(path.rsplit("/",1)[1]))})
         except (ValueError,KeyError) as exc: self._json({"error":str(exc)},400)

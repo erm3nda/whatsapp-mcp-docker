@@ -19,6 +19,9 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import dashboard_hooks
 
+_download_lock = threading.Lock()
+_downloads_in_progress = set()
+
 from neonize.client import NewClient
 from neonize.events import (
     ConnectedEv,
@@ -341,6 +344,8 @@ def _handle_message(client, event: MessageEv):
             event.Info.ID, chat_jid, sender, text or "", ts_str,
             src.IsFromMe, media_type, filename, raw_blob,
         )
+        if media_type == "image" and _auto_download_images():
+            threading.Thread(target=download_media,args=(event.Info.ID,chat_jid),daemon=True).start()
         if not message_type.startswith("protocol."):
             _emit_event("message.sent" if src.IsFromMe else "message.received", {
                 "event": "message.sent" if src.IsFromMe else "message.received",
@@ -642,6 +647,8 @@ def download_media(message_id: str, chat_jid: str) -> "str | None":
     if not row or not row[0]:
         return None
     raw_blob, media_type, filename = row
+    if not media_type:
+        return None
     try:
         msg = WAMessage()
         msg.ParseFromString(raw_blob)
@@ -661,7 +668,18 @@ def download_media(message_id: str, chat_jid: str) -> "str | None":
         out_path = os.path.realpath(os.path.join(chat_dir, name))
         if os.path.commonpath((chat_dir, out_path)) != chat_dir:
             return None
-        _client.download_any(msg, out_path)
+        key=(message_id,chat_jid)
+        with _download_lock:
+            if key in _downloads_in_progress:
+                return None
+            if os.path.isfile(out_path) and os.path.getsize(out_path)>0:
+                return out_path
+            _downloads_in_progress.add(key)
+        try:
+            _client.download_any(msg, out_path)
+        finally:
+            with _download_lock:
+                _downloads_in_progress.discard(key)
         _emit_event("message.media_downloaded", {"event": "message.media_downloaded",
                     "message_id": message_id, "chat_jid": chat_jid,
                     "filename": os.path.basename(out_path)}, f"download:{message_id}:{chat_jid}")
@@ -669,6 +687,18 @@ def download_media(message_id: str, chat_jid: str) -> "str | None":
     except Exception:
         print("[bridge] download error:\n" + traceback.format_exc(), flush=True)
         return None
+
+
+def _auto_download_images() -> bool:
+    conn=None
+    try:
+        conn=sqlite3.connect(f"file:{MESSAGES_DB_PATH}?mode=ro",uri=True,timeout=1)
+        row=conn.execute("SELECT value FROM panel_settings WHERE key='auto_download_media'").fetchone()
+        return bool(row and row[0]=="1")
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn: conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +729,20 @@ class _ControlHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/logout":
             ok, msg = stop_login()
             self._json(200, {"success": ok, "message": msg})
+        elif self.path == "/api/media/download":
+            try:
+                length=int(self.headers.get("Content-Length","0"))
+                if length<1 or length>4096: raise ValueError
+                body=json.loads(self.rfile.read(length).decode("utf-8"))
+                message_id,chat_jid=body.get("message_id"),body.get("chat_jid")
+                if not isinstance(message_id,str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}",message_id):
+                    raise ValueError
+                if not isinstance(chat_jid,str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}@[A-Za-z0-9._:-]{1,64}",chat_jid):
+                    raise ValueError
+                result=download_media(message_id,chat_jid)
+                self._json(200 if result else 502,{"success":bool(result)})
+            except (ValueError,TypeError,json.JSONDecodeError):
+                self._json(400,{"success":False,"error":"invalid request"})
         else:
             self._json(404, {"error": "not found"})
 
