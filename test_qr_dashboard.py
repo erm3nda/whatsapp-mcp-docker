@@ -320,6 +320,26 @@ class DashboardRoutesTests(unittest.TestCase):
         self.assertEqual(clients["clients"][0]["version"], "1.0")
         self.assertNotIn("secret-synthetic-session-id", body.decode())
         self.assertNotIn("last_activity", body.decode())
+        qr.mcp_client_registry.sync_sessions(str(self.store / "messages.db"), {})
+        _, body, _ = self.request("/api/mcp-clients")
+        self.assertEqual(json.loads(body)["clients"], [])
+        self.assertNotIn("secret-synthetic-session-id", body.decode())
+
+    def test_dynamic_lists_poll_existing_apis_without_replacing_forms(self):
+        _, body, _ = self.request("/mcp-panel")
+        html = body.decode()
+        self.assertIn("schedulePeriodicRefresh(refreshMcp)", html)
+        self.assertIn("Promise.allSettled([req('/api/mcp-clients'),req('/api/mcp-catalog')])", html)
+        self.assertIn("setInterval(run,30000)", html)
+
+        _, body, _ = self.request("/hooks")
+        html = body.decode()
+        self.assertIn("schedulePeriodicRefresh(refreshHooksLists)", html)
+        self.assertIn("req('/api/events'),req('/api/hooks')", html)
+        refresh = html.split("async function refreshHooksLists()", 1)[1].split("async function qr()", 1)[0]
+        self.assertIn("hooks-list-body", refresh)
+        self.assertNotIn("app.innerHTML", refresh)
+        self.assertNotIn("location.reload", refresh)
 
     def test_hooks_crud_persistence_and_no_delivery_in_ui_tests(self):
         status, body, _ = self.request("/api/hooks", "POST", {
