@@ -12,17 +12,185 @@ import os
 import time
 from pathlib import Path
 import socketserver
+import queue
+import socket
+import select
+import struct
 import subprocess
 import threading
 import io
 import json
 import urllib.request
 import qrcode
+import mimetypes
+import sqlite3
+import urllib.parse
+import secrets
+import sys
+import base64
+import hashlib
+import hmac
+import re
+from contextlib import closing
+
+sys.path.insert(0, str(Path(__file__).parent / "whatsapp-mcp-server"))
+import dashboard_hooks
+import mcp_client_registry
 
 PORT = int(os.environ.get("WHATSAPP_QR_PORT", "8765"))
 CONTAINER = "whatsapp-mcp"
 CONTROL_URL = os.environ.get("WHATSAPP_CONTROL_URL", "http://localhost:8080/api")   # bridge login control API
+STORE_DIR = Path(os.environ.get("WHATSAPP_STORE_DIR", str(Path(__file__).parent / "whatsapp-mcp-server" / "store"))).resolve()
+MEDIA_DIR = Path(os.environ.get("WHATSAPP_MEDIA_DIR", str(STORE_DIR))).resolve()
+DB_PATH = STORE_DIR / "messages.db"
+WEB_HOST = os.environ.get("WHATSAPP_QR_HOST", "127.0.0.1")
+WEB_TOKEN = os.environ.get("WHATSAPP_WEB_TOKEN", "")
 _latest = {"code": ""}
+_SENSITIVE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".log", ".env", ".pem", ".key", ".p12", ".pfx"}
+_VISIBLE_SUFFIXES = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".mkv", ".avi", ".webm",
+    ".ogg", ".mp3", ".m4a", ".wav", ".aac", ".opus", ".pdf", ".doc", ".docx",
+    ".xls", ".xlsx", ".ppt", ".pptx",
+}
+_MEDIA_SECRET = secrets.token_bytes(32)
+_MEDIA_INDEX = {}
+_CHAT_INDEX = {}
+_MEDIA_LOCK = threading.Lock()
+_MEDIA_EXTENSIONS = {
+    "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
+    "video": {".mp4", ".mov", ".mkv", ".avi", ".webm"},
+    "audio": {".ogg", ".mp3", ".m4a", ".wav", ".aac", ".opus"},
+}
+_MEDIA_TYPE_EXT = {"image": ".jpg", "video": ".mp4", "audio": ".ogg", "sticker": ".webp"}
+
+
+_LIVE_CLIENTS = set()
+_LIVE_LOCK = threading.Lock()
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _broadcast_hook_event(payload):
+    event = payload.get("event")
+    if not isinstance(event, str) or event not in dashboard_hooks.EVENTS:
+        raise ValueError("Evento no catalogado.")
+    with _LIVE_LOCK:
+        if not _LIVE_CLIENTS:
+            return
+        data = json.dumps({"event_name": event, "received_at": time.time(),
+                           "details": payload}, ensure_ascii=False).encode("utf-8")
+        for client in _LIVE_CLIENTS:
+            try:
+                client.put_nowait(data)
+            except queue.Full:
+                # A slow listener must not block HTTP delivery.
+                try:
+                    client.get_nowait()
+                    client.put_nowait(data)
+                except (queue.Empty, queue.Full):
+                    pass
+
+
+def _ws_frame(opcode, payload=b""):
+    size = len(payload)
+    if size < 126:
+        header = bytes((0x80 | opcode, size))
+    elif size <= 65535:
+        header = bytes((0x80 | opcode, 126)) + struct.pack("!H", size)
+    else:
+        header = bytes((0x80 | opcode, 127)) + struct.pack("!Q", size)
+    return header + payload
+
+
+def _read_exact(sock, size):
+    result = bytearray()
+    while len(result) < size:
+        chunk = sock.recv(size - len(result))
+        if not chunk:
+            raise ConnectionError("WebSocket closed")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def _ws_control(sock):
+    first, second = _read_exact(sock, 2)
+    opcode = first & 0x0F
+    size = second & 0x7F
+    # Listener has no data messages; only masked, bounded, final control frames.
+    if first & 0xF0 != 0x80 or not second & 0x80 or size > 125 or opcode not in (8, 9, 10):
+        sock.sendall(_ws_frame(8, struct.pack("!H", 1002)))
+        return False
+    mask = _read_exact(sock, 4)
+    payload = bytes(v ^ mask[i % 4] for i, v in enumerate(_read_exact(sock, size)))
+    if opcode == 8:
+        sock.sendall(_ws_frame(8, payload))
+        return False
+    if opcode == 9:
+        sock.sendall(_ws_frame(10, payload))
+    return True
+
+
+def _visible_file(path):
+    try:
+        rel = path.relative_to(MEDIA_DIR)
+    except ValueError:
+        return False
+    return (path.is_file() and not path.is_symlink() and path.suffix.lower() in _VISIBLE_SUFFIXES
+            and path.suffix.lower() not in _SENSITIVE_SUFFIXES
+            and path.name not in {"session.db", "messages.db"} and not any(part.startswith(".") for part in rel.parts))
+
+
+def _file_kind(path):
+    suffix = path.suffix.lower()
+    return next((kind for kind, extensions in _MEDIA_EXTENSIONS.items() if suffix in extensions), "document")
+
+
+def _clean_chat_name(name, jid=""):
+    value = name if isinstance(name, str) else ""
+    if not value.strip() or value == jid:
+        return "Chat sin nombre"
+    return "".join(ch for ch in value.strip() if ch.isprintable())[:100] or "Chat sin nombre"
+
+
+def _media_capability(path):
+    relative = path.relative_to(MEDIA_DIR).as_posix()
+    stat = path.stat()
+    file_id = hmac.new(_MEDIA_SECRET, f"{relative}\0{stat.st_size}\0{stat.st_mtime_ns}".encode(), hashlib.sha256).hexdigest()[:32]
+    token = hmac.new(_MEDIA_SECRET, f"serve:{file_id}".encode(), hashlib.sha256).hexdigest()
+    with _MEDIA_LOCK:
+        _MEDIA_INDEX[file_id] = relative
+    return file_id, token
+
+
+def _resolve_media(file_id, token):
+    if not re.fullmatch(r"[a-f0-9]{32}", file_id or ""):
+        return None
+    expected = hmac.new(_MEDIA_SECRET, f"serve:{file_id}".encode(), hashlib.sha256).hexdigest()
+    if not token or not hmac.compare_digest(token, expected):
+        return None
+    with _MEDIA_LOCK:
+        relative = _MEDIA_INDEX.get(file_id)
+    if not relative:
+        return None
+    try:
+        path = (MEDIA_DIR / relative).resolve(strict=True)
+        if not path.is_relative_to(MEDIA_DIR) or not _visible_file(path):
+            return None
+        # Reject a changed/replaced file; refresh the gallery to issue a fresh capability.
+        current_id, _ = _media_capability(path)
+        if current_id != file_id:
+            return None
+        return path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _bridge_status():
+    try:
+        with urllib.request.urlopen(CONTROL_URL + "/status", timeout=3) as r:
+            data=json.load(r)
+        return {"available":True,"paired":bool(data.get("paired")),"connected":bool(data.get("connected")),"login_in_progress":bool(data.get("login_in_progress"))}
+    except (OSError,ValueError,TypeError):
+        return {"available":False,"paired":False,"connected":False,"login_in_progress":False}
 
 
 def _bridge_post(path):
@@ -70,116 +238,548 @@ def render_png(code):
     img.save(buf, format="PNG")
     return buf.getvalue()
 
-PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>WhatsApp QR</title>
-<style>
-  body{font-family:system-ui,sans-serif;text-align:center;background:#111;color:#eee;padding:24px}
-  img{background:#fff;padding:16px;border-radius:12px}
-  .muted{color:#888;font-size:14px;max-width:520px;margin:12px auto}
-  button{font-size:16px;padding:10px 20px;margin:6px;border:0;border-radius:8px;cursor:pointer}
-  #gen{background:#25d366;color:#053} #stop{background:#444;color:#eee}
-  #wrap{display:none}
-</style></head><body>
-<h2>Scan with WhatsApp &rarr; Linked Devices &rarr; Link a Device</h2>
-<p class="muted">For your safety the QR is <b>not</b> shown until you ask for it —
-each scan is a linking attempt, and too many in a row makes WhatsApp say
-"couldn't link device, try again later". Click Generate only when you're
-ready to scan, and stop as soon as you're paired.</p>
-<button id="gen" onclick="start()">Generate QR code</button>
-<div id="wrap">
-  <div><img id="qr" alt="QR" width="320" height="320"></div>
-  <p class="muted" id="status"></p>
-  <button id="stop" onclick="stop()">Stop</button>
-</div>
+PAGE = """<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>WhatsApp &#183; Panel local</title><style>
+:root{color-scheme:dark;--bg:#101511;--panel:#1a211c;--line:#2b382f;--green:#57d68d;--muted:#9eaaa2}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#eaf1eb;font:13px system-ui,Segoe UI,sans-serif;overflow-x:hidden}
+header{display:flex;align-items:center;gap:16px;padding:7px max(12px,calc((100vw - 1120px)/2));border-bottom:1px solid var(--line);background:#141b16}
+header strong{color:var(--green);font-size:15px;white-space:nowrap}nav{display:flex;gap:4px;flex-wrap:wrap}a{color:inherit;text-decoration:none;padding:6px 8px;border-radius:6px}a:hover,.active{background:#26372c;color:var(--green)}
+main{max-width:1120px;margin:14px auto;padding:0 12px}.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:10px;margin:7px 0}
+h1{font-size:19px;margin:0 0 10px}h2{font-size:14px;margin:0 0 7px}.muted{color:var(--muted)}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
+.metric-card{margin:0;padding:8px 10px}.metric{font-size:22px;font-weight:700;color:var(--green);line-height:1.1}.section{margin-top:10px}
+button,input,select{font:inherit;color:inherit;background:#101712;border:1px solid #405045;border-radius:6px;padding:6px 8px;min-width:0}button{cursor:pointer;background:#254331;color:#dff8e7}button.secondary{background:#242d27}button.danger{background:#512d2d}
+label{display:grid;gap:3px}.row{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.notice{color:#f3cc89}.chat-list{border-top:1px solid var(--line)}
+.chat-row{border-bottom:1px solid var(--line)}.chat-row summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:minmax(120px,1fr) minmax(150px,2fr) minmax(105px,auto);gap:10px;align-items:center;padding:7px 2px}
+.chat-row summary::-webkit-details-marker{display:none}.chat-name{font-weight:650}.chat-snippet{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c4cec6}.chat-time{color:var(--muted);text-align:right;font-size:12px}.chat-detail{padding:2px 6px 7px 14px}.message-line{display:grid;grid-template-columns:50px minmax(0,1fr) auto;gap:8px;padding:4px 0;border-top:1px solid #263129}.message-from{color:var(--green);font-size:12px}.message-text{overflow-wrap:anywhere}.message-time{color:var(--muted);font-size:11px}
+.client-line{display:grid;grid-template-columns:minmax(130px,1fr) minmax(140px,2fr);gap:8px;padding:5px 2px;border-top:1px solid var(--line)}
+.mcp-view{overflow-y:scroll;scrollbar-color:#668675 #1a211c;scrollbar-width:auto}
+.mcp-view body{overflow-x:clip}
+.mcp-view::-webkit-scrollbar{width:12px}.mcp-view::-webkit-scrollbar-track{background:#1a211c}.mcp-view::-webkit-scrollbar-thumb{background:#668675;border:2px solid #1a211c;border-radius:8px}
+.mcp-view header{position:sticky;top:0;z-index:10}
+.mcp-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(170px,220px);gap:9px;align-items:start}
+.mcp-main,.mcp-clients{min-width:0}.mcp-main .card,.mcp-clients.card{margin-top:0}
+.mcp-clients{grid-column:2;grid-row:1}.mcp-main{grid-column:1;grid-row:1}
+.mcp-client{padding:4px 2px;border-top:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mcp-status{font-size:11px;line-height:1.35;margin-bottom:5px;overflow-wrap:anywhere}
+.mcp-route{font-size:12px;line-height:1.5;overflow-wrap:anywhere}.mcp-note{font-size:11px;color:var(--muted)}
+.mcp-main code{overflow-wrap:anywhere}
+.hook-form{display:grid;grid-template-columns:minmax(145px,1.1fr) minmax(200px,2fr) minmax(150px,1.3fr) auto auto;gap:7px;align-items:end}.hook-form label{font-size:11px;color:var(--muted)}.hook-form input,.hook-form select{width:100%;font-size:12px}
+.table-wrap{width:100%;overflow-x:auto}table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{text-align:left;vertical-align:middle;border-top:1px solid var(--line);padding:6px 5px;overflow-wrap:anywhere}th{font-size:11px;color:var(--muted);font-weight:600}td.actions{white-space:nowrap}td.actions button{padding:4px 6px;margin:1px;font-size:11px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px}.file-card{padding:8px;margin:0;min-width:0}.file-name{font-weight:600;overflow-wrap:anywhere}.file-meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere;margin-top:3px}
+.preview{width:100%;aspect-ratio:16/10;display:flex;align-items:center;justify-content:center;background:#0d120e;border-radius:6px;overflow:hidden;margin-bottom:6px}.preview img,.preview video{width:100%;height:100%;object-fit:cover}.preview video{background:#000}.preview.missing{flex-direction:column;gap:4px;color:#c2c9c3;text-align:center;padding:8px}.file-icon{font-size:27px;color:var(--green);font-weight:750}.audio-preview{width:100%;margin:7px 0}.file-actions{display:flex;gap:6px;margin-top:7px}.file-actions a{padding:4px 7px;border:1px solid #405045;border-radius:6px;font-size:11px}.pager{margin-top:8px}
+#qr{background:white;padding:8px;border-radius:8px;max-width:100%;height:auto}.qr-copy{margin:4px 0 8px;color:var(--muted)}
+@media(max-width:720px){header{display:block}nav{margin-top:5px}.hook-form{grid-template-columns:repeat(2,minmax(0,1fr))}.hook-form .wide{grid-column:1/-1}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.chat-row summary{grid-template-columns:minmax(0,1fr) auto}.chat-snippet{grid-column:1/-1;grid-row:2}.chat-time{grid-column:2;grid-row:1}.tiles{grid-template-columns:repeat(auto-fill,minmax(135px,1fr))}.mcp-grid{grid-template-columns:minmax(0,1fr)}.mcp-clients{grid-column:1;grid-row:1}.mcp-main{grid-column:1;grid-row:2}}
+@media(max-width:420px){main{padding:0 8px}.hook-form{grid-template-columns:1fr}.hook-form .wide{grid-column:auto}.client-line{grid-template-columns:1fr;gap:2px}td.actions button{padding:3px 4px}th,td{padding:5px 3px}}
+.received-events summary{cursor:pointer}.received-events .table-wrap{max-height:300px;overflow:auto;margin-top:8px}.event-meta{font-size:11px;overflow-wrap:anywhere}.event-status{margin:6px 0;font-size:11px}
+.json-node{display:block;font:12px/1.5 Consolas,monospace;overflow-wrap:anywhere;white-space:pre-wrap}.json-branch>summary{cursor:pointer;color:#85c9f0}.json-children{margin-left:14px;padding-left:9px;border-left:1px solid #365246}.json-value{color:#c3dfec}.event-meta{min-width:180px;max-width:640px}nav a.qr-disconnected{background:#562c31;color:#ffd2d4;font-weight:700}nav a.qr-connected{color:var(--green)}nav a.qr-pending{background:#584927;color:#ffe0a2}.connection-indicator{font-weight:700;padding:8px 0}.qr-disconnected.connection-indicator{color:#ff9797}.qr-connected.connection-indicator{color:var(--green)}.qr-pending.connection-indicator{color:#ffd47d}</style><header><strong>WhatsApp MCP</strong><nav><a href="/dashboard">Resumen</a><a href="/qr">QR</a><a href="/hooks">Hooks</a><a href="/mcp-panel">MCP</a><a href="/galeria">Galer&#237;a</a></nav></header>
+<main id="app"><p class="muted">Cargando panel local...</p></main>
 <script>
-let active = false, generation = 0, lastCode = "", imageURL = null;
-const statusEl = () => document.getElementById('status');
-async function tick(id){
-  if(!active || id !== generation) return;
-  try {
-    const code = (await (await fetch('/code', {cache:'no-store'})).text()).trim();
-    if(!active || id !== generation) return;
-    if(code === 'PAIRED') {
-      active = false; statusEl().textContent = 'Already paired.';
-      document.getElementById('qr').style.display = 'none'; return;
-    }
-    if(!code) statusEl().textContent = 'Waiting for the QR code...';
-    else if(code !== lastCode) {
-      const response = await fetch('/qr.png?t=' + Date.now(), {cache:'no-store'});
-      if(!response.ok) throw new Error('QR image unavailable');
-      const blob = await response.blob();
-      if(!active || id !== generation) return;
-      const url = URL.createObjectURL(blob);
-      const img = document.getElementById('qr');
-      if(imageURL) URL.revokeObjectURL(imageURL);
-      imageURL = url; img.src = url; img.style.display = ''; lastCode = code;
-      statusEl().textContent = 'Scan with WhatsApp; the image updates only when the code changes.';
-    }
-  } catch(e) { if(active && id === generation) statusEl().textContent = 'Waiting for QR image: ' + e.message; }
-  if(active && id === generation) setTimeout(()=>tick(id), 1000);
+const app=document.querySelector('#app'), path=location.pathname;
+if(path==='/mcp-panel')document.documentElement.classList.add('mcp-view');
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const req=async(url,opt={})=>{let r=await fetch(url,{cache:'no-store',...opt});let d=await r.json();if(!r.ok){let e=Error(d.error||'Error');e.status=r.status;throw e}return d};
+document.querySelectorAll('nav a').forEach(a=>{if(a.getAttribute('href')===path||path==='/')a.classList.add('active')});
+let refreshTimer=null, refreshBusy=false;
+let connectionBusy=false;
+async function refreshConnection(){if(connectionBusy)return;connectionBusy=true;try{const st=await req('/api/connection');const state=!st.available?'No disponible':st.connected?'Conectado':st.login_in_progress?'Vinculando':st.paired?'Vinculado, desconectado':'Sin vincular';const cls=st.connected?'qr-connected':st.login_in_progress?'qr-pending':'qr-disconnected';const link=document.querySelector('nav a[href="/qr"]');if(link){link.classList.remove('qr-connected','qr-pending','qr-disconnected');link.classList.add(cls);link.textContent='QR · '+state;link.title=state}const badge=document.querySelector('#connection-state');if(badge){badge.className='connection-indicator '+cls;badge.textContent=state}const gen=document.querySelector('#gen');if(gen){gen.disabled=st.connected||st.login_in_progress;gen.textContent=st.paired?'Reconectar':'Generar QR'}const stop=document.querySelector('#stop');if(stop)stop.disabled=!st.login_in_progress;return st}catch(e){const link=document.querySelector('nav a[href="/qr"]');if(link){link.classList.add('qr-disconnected');link.textContent='QR · No disponible'}}finally{connectionBusy=false}}
+
+const when=s=>{if(!s)return '?';const v=String(s).replace(' ','T');const d=new Date(v);return Number.isNaN(d.getTime())?String(s).slice(0,16):d.toLocaleString([], {dateStyle:'short',timeStyle:'short'})};
+function noAccess(){app.innerHTML='<h1>Resumen</h1><p class="notice">No se muestran datos porque el servidor no permite esta lectura.</p>'}
+async function dashboard(){app.innerHTML=`<h1>Resumen</h1><section class="metrics" id="metrics"></section><section class="card section"><h2>Chats recientes</h2><div id="chat-list" class="chat-list"><p class="muted">Cargando...</p></div></section>`;await refreshDashboard();if(refreshTimer)clearInterval(refreshTimer);refreshTimer=setInterval(()=>refreshDashboard(),30000)}
+async function refreshDashboard(){if(refreshBusy||!document.querySelector('#metrics'))return;refreshBusy=true;const expanded=new Set([...document.querySelectorAll('.chat-row[open]')].map(e=>e.dataset.chatId));const scrollY=window.scrollY;try{const [counts,chats]=await Promise.all([req('/api/dashboard'),req('/api/recent-chats?limit=20')]);document.querySelector('#metrics').innerHTML=[['Chats',counts.chats],['Mensajes',counts.messages],['Ficheros',counts.files],['Multimedia',counts.media]].map(x=>`<div class="card metric-card"><div class="muted">${x[0]}</div><div class="metric">${x[1]}</div></div>`).join('');const list=document.querySelector('#chat-list');list.innerHTML=chats.items.map(c=>`<details class="chat-row" data-chat-id="${esc(c.id)}" ${expanded.has(c.id)?'open':''}><summary><span class="chat-name">${esc(c.name)}</span><span class="chat-snippet">${esc(c.snippet)}</span><time class="chat-time">${esc(when(c.timestamp))}</time></summary><div class="chat-detail"><span class="muted">Cargando unos pocos mensajes...</span></div></details>`).join('')||'<p class="muted">No hay chats para mostrar.</p>';list.querySelectorAll('.chat-row').forEach(row=>row.addEventListener('toggle',()=>{if(row.open)loadChat(row)}));for(const row of list.querySelectorAll('.chat-row[open]'))await loadChat(row,true);window.scrollTo(0,scrollY)}catch(e){if(e.status===401||e.status===403){noAccess()}else if(document.querySelector('#chat-list'))document.querySelector('#chat-list').innerHTML='<p class="notice">No se pudo actualizar este resumen.</p>'}finally{refreshBusy=false}}
+async function loadChat(row,force=false){if(row.dataset.loading==='1'||(row.dataset.loaded==='1'&&!force))return;row.dataset.loading='1';const area=row.querySelector('.chat-detail');try{const d=await req('/api/chat-messages?id='+encodeURIComponent(row.dataset.chatId));area.innerHTML=d.items.map(m=>`<div class="message-line"><span class="message-from">${esc(m.from)}</span><span class="message-text">${esc(m.text)}</span><time class="message-time">${esc(when(m.timestamp))}</time></div>`).join('')||'<span class="muted">Sin mensajes recientes.</span>';row.dataset.loaded='1'}catch(e){if(e.status===401||e.status===403)noAccess();else area.innerHTML='<span class="notice">No se pudo leer este chat.</span>'}finally{delete row.dataset.loading}}
+async function mcpPanel(){app.innerHTML=`<h1>MCP</h1><div class="mcp-grid"><aside class="card mcp-clients" aria-labelledby="mcp-client-title"><h2 id="mcp-client-title">Clientes MCP <span id="client-count"></span></h2><div id="mcp-clients" class="muted">Consultando sesiones...</div></aside><div class="mcp-main"><section class="card"><h2>Rutas MCP</h2><div id="mcp-routes" class="mcp-route muted">Consultando cat&#225;logo...</div></section><section class="card"><h2>Herramientas MCP</h2><div id="mcp-tools" class="muted">Consultando cat&#225;logo...</div></section></div></div>`;await refreshMcp();if(refreshTimer)clearInterval(refreshTimer);refreshTimer=setInterval(refreshMcp,30000)}
+async function refreshMcp(){if(refreshBusy||!document.querySelector('#mcp-clients'))return;refreshBusy=true;try{const [mcp,cat]=await Promise.all([req('/api/mcp-clients'),req('/api/mcp-catalog')]);const observable=mcp.transport==='Streamable HTTP (sesiones con estado)';document.querySelector('#client-count').textContent=observable?`(${mcp.clients.length})`:'(no observable)';const note=observable?'Sesiones registradas; no confirma conexi\u00f3n abierta.':mcp.observation;document.querySelector('#mcp-clients').innerHTML=`<div class="mcp-status muted">${esc(note)}</div>${mcp.clients.map(c=>`<div class="mcp-client" title="${esc(c.name)}${c.synthetic?' (sint&#233;tico)':''}"><b>${esc(c.name)}</b>${c.synthetic?' <span class="muted">(ejemplo)</span>':''}</div>`).join('')}`;const routes=document.querySelector('#mcp-routes'),tools=document.querySelector('#mcp-tools');if(!cat.available){routes.textContent='Cat\u00e1logo no disponible desde este panel.';tools.textContent='Cat\u00e1logo no disponible desde este panel.';return}routes.innerHTML=(cat.routes.map(r=>`<div><b>${esc(r.methods.join(' / '))}</b> <code>${esc(r.path)}</code></div>`).join('')||'<div>Este transporte no expone rutas HTTP observables.</div>')+`<div class="mcp-note">${cat.preview?'Vista previa de desarrollo; no es el servidor activo.':'Cat&#225;logo al iniciar; puede desactualizarse tras una parada inesperada.'}</div>`;tools.innerHTML=cat.tools.map(t=>`<div class="client-line"><code>${esc(t.name)}</code><span>${esc(t.description)}</span></div>`).join('')||'<p class="muted">No hay tools registradas.</p>'}catch(e){if(e.status===401||e.status===403){app.innerHTML='<h1>MCP</h1><p class="notice">No se muestran datos porque el servidor no permite esta lectura.</p>'}else{document.querySelector('#mcp-clients').textContent='No se pudo actualizar el cat\u00e1logo.'}}finally{refreshBusy=false}}
+function galleryIcon(f){const ext=(f.name.split('.').pop()||'FILE').toUpperCase().slice(0,5);return f.kind==='document'?ext:f.kind.toUpperCase()}
+async function gallery(page=0,type='all'){let d;try{d=await req(`/api/gallery?page=${page}&type=${encodeURIComponent(type)}`)}catch(e){noAccess();return}app.innerHTML=`<h1>Galer&#237;a local</h1><div class="row"><label>Tipo <select id="type">${['all','image','video','audio','document'].map(t=>`<option value="${t}" ${t===type?'selected':''}>${t==='all'?'Todos':t}</option>`).join('')}</select></label><span class="muted">${d.total} archivos &#183; ${d.available} locales &#183; ${d.not_downloaded} no descargados &#183; p&#225;gina ${page+1}</span></div><div class="tiles">${d.items.map(f=>`<article class="card file-card"><div class="file-name">${esc(f.name)}</div><div class="file-meta">${esc(f.kind)}${f.mime_type?` &#183; ${esc(f.mime_type)}`:''}</div>${!f.available?`<div class="preview missing"><span class="file-icon">${esc(galleryIcon(f))}</span><b>No descargado localmente</b></div>`:f.kind==='image'?`<a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer"><div class="preview"><img loading="lazy" src="${esc(f.url)}" alt="${esc(f.name)}"></div></a>`:f.kind==='video'?`<div class="preview"><video controls preload="metadata" playsinline src="${esc(f.url)}"></video></div>`:f.kind==='audio'?`<audio class="audio-preview" controls preload="none" src="${esc(f.url)}"></audio>`:`<div class="preview"><span class="file-icon">${esc(galleryIcon(f))}</span></div>`}${f.available?`<div class="file-meta">${esc(f.size_label)}</div><div class="file-actions"><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">Abrir</a><a href="${esc(f.download_url)}" download="${esc(f.download_name)}">Descargar</a></div>`:`<div class="file-meta">Vista previa y apertura no disponibles</div>`}</article>`).join('')||'<p class="muted">No hay archivos para este filtro.</p>'}</div><div class="row pager"><button id="prev" ${page<=0?'disabled':''}>Anterior</button><button id="next" ${!d.more?'disabled':''}>Siguiente</button></div>`;document.querySelector('#type').onchange=e=>gallery(0,e.target.value);document.querySelector('#prev').onclick=()=>gallery(page-1,type);document.querySelector('#next').onclick=()=>gallery(page+1,type)}
+let liveSocket=null,liveRetry=null,liveRows=[],liveCount=0;
+const liveNodes=new WeakMap();
+function jsonTree(value,key){
+ const node=document.createElement('span');node.className='json-node';const label=key===undefined?'':JSON.stringify(key)+': ';
+ if(value!==null&&typeof value==='object'){
+  const d=document.createElement('details');d.className='json-branch';const summary=document.createElement('summary');
+  const arr=Array.isArray(value);summary.textContent=label+(arr?'Array('+value.length+')':'Object ('+Object.keys(value).length+')');d.append(summary);
+  const children=document.createElement('div');children.className='json-children';Object.entries(value).forEach(([k,v])=>children.append(jsonTree(v,k)));d.append(children);node.append(d);
+ }else{const line=document.createElement('span');line.className='json-value';line.textContent=label+JSON.stringify(value);node.append(line)}return node;
 }
-async function start(){
-  if(active) return;
-  active = true; const id = ++generation; lastCode = '';
-  document.getElementById('gen').disabled = true;
-  document.getElementById('wrap').style.display = 'block';
-  document.getElementById('qr').style.display = 'none';
-  statusEl().textContent = 'Starting pairing...';
-  try {
-    const r = await fetch('/start', {method:'POST'}), result = await r.json();
-    if(!result.success) throw new Error(result.message || 'Pairing could not start');
-    tick(id);
-  } catch(e) { active=false; document.getElementById('gen').disabled=false; statusEl().textContent=e.message; }
+function paintLiveEvents(){const table=document.querySelector('#received-events-body');if(!table)return;
+ const count=document.querySelector('#received-events-count');count.textContent='('+liveCount+(liveCount>liveRows.length?' · últimos '+liveRows.length:'')+')';
+ const desired=liveRows.map(e=>{let row=liveNodes.get(e);if(row)return row;row=document.createElement('tr');const time=row.insertCell();time.textContent=when(new Date(e.received_at*1000).toISOString());const name=row.insertCell();name.textContent=e.event_name;const data=row.insertCell();data.className='event-meta';const tree=jsonTree(e.details);const top=tree.querySelector('details');if(top)top.open=true;data.append(tree);liveNodes.set(e,row);return row;});
+ for(const row of [...table.children])if(!desired.includes(row))row.remove();
+ for(let i=0;i<desired.length;i++)if(table.children[i]!==desired[i])table.insertBefore(desired[i],table.children[i]||null);
+ if(!desired.length)table.innerHTML='<tr><td colspan="3" class="muted">Esperando eventos...</td></tr>';
 }
-async function stop(){
-  active = false; ++generation; lastCode='';
-  document.getElementById('gen').disabled = true;
-  try { const r = await fetch('/stop', {method:'POST'}); await r.json(); } catch(e) {}
-  if(imageURL) URL.revokeObjectURL(imageURL); imageURL = null;
-  document.getElementById('qr').removeAttribute('src');
-  document.getElementById('wrap').style.display = 'none';
-  document.getElementById('gen').disabled = false;
-}
-</script>
-</body></html>"""
+function connectLiveEvents(){const status=document.querySelector('#received-events-status');if(!status)return;clearTimeout(liveRetry);if(liveSocket&&liveSocket.readyState<=1){status.textContent=liveSocket.readyState===1?'Escuchando en directo. Sin historial.':'Conectando...';return}const scheme=location.protocol==='https:'?'wss:':'ws:';const ws=new WebSocket(scheme+'//'+location.host+'/api/hooks/live');liveSocket=ws;ws.onopen=()=>{const el=document.querySelector('#received-events-status');if(el)el.textContent='Escuchando en directo. Sin historial.'};ws.onmessage=event=>{try{liveRows.unshift(JSON.parse(event.data));liveCount++;liveRows=liveRows.slice(0,10);paintLiveEvents()}catch(e){}};ws.onclose=()=>{if(liveSocket!==ws)return;const el=document.querySelector('#received-events-status');if(el){el.textContent='Desconectado. Reconectando...';liveRetry=setTimeout(connectLiveEvents,2000)}}}
+window.addEventListener('pagehide',()=>{clearTimeout(liveRetry);if(liveSocket){const ws=liveSocket;liveSocket=null;ws.close()}liveRows=[]});
+async function hooks(){let events,items;const wasOpen=!!document.querySelector('#received-events')?.open;try{[events,items]=await Promise.all([req('/api/events'),req('/api/hooks')])}catch(e){noAccess();return}app.innerHTML=`<h1>Eventos y webhooks</h1><section class="card"><form id="form" class="hook-form"><input type="hidden" name="id"><label>Evento<select name="event_name">${events.map(e=>`<option value="${esc(e.name)}">${esc(e.name)}</option>`).join('')}</select></label><label class="wide">Destino HTTP(S)<input required maxlength="2048" type="url" name="url" placeholder="https://&#8230;" autocomplete="url"></label><label>Clave (opcional)<input type="password" maxlength="4096" name="secret" autocomplete="new-password" placeholder="Vac&#237;a conserva la actual"></label><label><span>Estado</span><span><input type="checkbox" name="enabled" checked> Activo</span></label><div class="row"><button>Guardar</button><button type="button" class="secondary" id="cancel" hidden>Cancelar</button></div></form></section><section class="card"><div class="table-wrap"><table><thead><tr><th>Evento / destino</th><th>Estado</th><th>Clave</th><th>Acciones</th></tr></thead><tbody>${items.map(h=>`<tr><td><b>${esc(h.event_name)}</b><br><span class="muted">${esc(h.url)}</span></td><td>${h.enabled?'Activo':'Inactivo'}</td><td>${h.has_secret?'Configurada':'?'}</td><td class="actions"><button class="secondary" data-edit="${esc(h.id)}">Editar</button><button class="secondary" data-toggle="${esc(h.id)}" data-on="${!h.enabled}">${h.enabled?'Pausar':'Activar'}</button><button class="danger" data-delete="${esc(h.id)}">Borrar</button></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No hay destinos configurados.</td></tr>'}</tbody></table></div></section><details class="card received-events" id="received-events" ${wasOpen?'open':''}><summary><b>Eventos recibidos</b> <span id="received-events-count" class="muted"></span></summary><div class="row"><input id="hook-test-url" type="url" readonly aria-label="URL de prueba" style="flex:1;min-width:0"><button class="secondary" id="copy-hook-test" type="button">Copiar URL de prueba</button><button type="button" class="secondary" id="clear-live-events">Limpiar</button></div><p class="muted event-status">Configura esta URL como destino del webhook para verificar su llegada por HTTP. Si el panel requiere token, introd&uacute;celo como clave del hook.</p><p class="muted event-status" id="received-events-status">Consultando actividad...</p><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Evento</th><th>Datos</th></tr></thead><tbody id="received-events-body"></tbody></table></div></details>`;const testUrl=document.querySelector('#hook-test-url');testUrl.value=location.origin+'/hooks/test';document.querySelector('#copy-hook-test').onclick=async()=>{try{await navigator.clipboard.writeText(testUrl.value)}catch(e){testUrl.focus();testUrl.select();document.execCommand('copy')}};document.querySelector('#clear-live-events').onclick=()=>{liveRows=[];liveCount=0;paintLiveEvents()};paintLiveEvents();connectLiveEvents();let form=document.querySelector('#form');form.onsubmit=async e=>{e.preventDefault();let x=Object.fromEntries(new FormData(form));x.enabled=form.elements.enabled.checked;try{await req('/api/hooks'+(x.id?'/'+encodeURIComponent(x.id):''),{method:x.id?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(x)});hooks()}catch(err){alert(err.message)}};document.querySelector('#cancel').onclick=()=>hooks();document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{let h=items.find(z=>z.id===b.dataset.edit);form.elements.id.value=h.id;form.elements.event_name.value=h.event_name;form.elements.url.value=h.url;form.elements.secret.value='';form.elements.enabled.checked=!!h.enabled;document.querySelector('#cancel').hidden=false;form.scrollIntoView({block:'nearest'})});document.querySelectorAll('[data-toggle]').forEach(b=>b.onclick=async()=>{try{await req('/api/hooks/'+encodeURIComponent(b.dataset.toggle),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:b.dataset.on==='true'})});hooks()}catch(e){alert(e.message)}});document.querySelectorAll('[data-delete]').forEach(b=>b.onclick=async()=>{if(confirm('Borrar destino?')){try{await req('/api/hooks/'+encodeURIComponent(b.dataset.delete),{method:'DELETE'});hooks()}catch(e){alert(e.message)}}})}
+async function qr(){app.innerHTML=`<h1>Vincular dispositivo</h1><section class="card"><p class="qr-copy">El QR solo aparece despu&#233;s de solicitarlo. Det&#233;n pairing al terminar.</p><div class="row"><button id="gen">Generar QR</button><button id="stop" class="secondary">Detener</button></div><p id="connection-state" class="connection-indicator">Consultando estado...</p><p id="status" class="muted"></p><img id="qr" width="240" hidden alt="QR de emparejamiento"></section>`;let active=false,last='';async function tick(){if(!active)return;let c=(await (await fetch('/code',{cache:'no-store'})).text()).trim();if(c==='PAIRED'){active=false;document.querySelector('#status').textContent='Dispositivo emparejado.';document.querySelector('#qr').hidden=true;refreshConnection()}else{document.querySelector('#status').textContent=c?'C\u00f3digo disponible; se actualizar\u00e1 al rotar.':'Esperando el c\u00f3digo...';if(c&&c!==last){last=c;document.querySelector('#qr').src='/qr.png?t='+Date.now();document.querySelector('#qr').hidden=false}if(active)setTimeout(tick,1000)}}document.querySelector('#gen').onclick=async()=>{active=true;last='';let r=await req('/start',{method:'POST'});document.querySelector('#status').textContent=r.message||'Iniciando...';tick()};document.querySelector('#stop').onclick=async()=>{active=false;await req('/stop',{method:'POST'});document.querySelector('#qr').hidden=true;document.querySelector('#status').textContent='Detenido.';refreshConnection()};refreshConnection();if((await req('/api/connection')).login_in_progress){active=true;tick()}}
+refreshConnection();setInterval(refreshConnection,2500);
+({"/":dashboard,"/dashboard":dashboard,"/mcp-panel":mcpPanel,"/galeria":()=>gallery(),"/hooks":hooks,"/qr":qr}[path]||dashboard)().catch(e=>{app.innerHTML=`<h1>No se pudo cargar</h1><p class="notice">${esc(e.message)}</p>`});
+</script></main></html>"""
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def _send(self, body, ctype):
-        self.send_response(200)
+    def _send(self, body, ctype, status=200):
+        self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
+    def _authorized(self):
+        try:
+            host = (urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname or "").lower()
+        except ValueError:
+            host = ""
+        if WEB_HOST in ("127.0.0.1", "localhost", "::1"):
+            return host in ("localhost", "127.0.0.1", "::1")
+        if not WEB_TOKEN or not host:
+            return False
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            return secrets.compare_digest(auth[7:], WEB_TOKEN)
+        if auth.startswith("Basic "):
+            try:
+                password = base64.b64decode(auth[6:], validate=True).decode("utf-8").split(":", 1)[1]
+                return secrets.compare_digest(password, WEB_TOKEN)
+            except (ValueError, UnicodeDecodeError, IndexError):
+                return False
+        return False
+
+    def _deny(self):
+        body = json.dumps({"error": "Autenticación requerida."}).encode("utf-8")
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="WhatsApp MCP local", charset="UTF-8"')
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, data, status=200):
+        self._send(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)
+
+    def _send_file(self, path, download=False):
+        size = path.stat().st_size
+        start, end, status = 0, max(0, size - 1), 200
+        range_header = self.headers.get("Range", "")
+        if range_header:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+            if not match or size == 0:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            left, right = match.groups()
+            if left:
+                start = int(left)
+                end = min(int(right), size - 1) if right else size - 1
+            else:
+                suffix = int(right or "0")
+                start = max(0, size - suffix)
+                end = size - 1
+            if start >= size or end < start:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        name = path.name.replace("\r", "_").replace("\n", "_")
+        disposition = "attachment" if download else "inline"
+        self.send_response(status)
+        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Disposition",
+                         f"{disposition}; filename=\"download\"; filename*=UTF-8''{urllib.parse.quote(name, safe='')}")
+        self.send_header("Content-Length", str(max(0, end - start + 1)))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with path.open("rb") as source:
+                source.seek(start)
+                remaining = max(0, end - start + 1)
+                while remaining and (chunk := source.read(min(64 * 1024, remaining))):
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > 16384:
+            raise ValueError("Tamaño de petición no válido.")
+        raw = self.rfile.read(length)
+        obj = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(obj, dict):
+            raise ValueError("Se esperaba un objeto JSON.")
+        return obj
+
+    def _counts(self):
+        if not DB_PATH.exists():
+            return {"chats": 0, "messages": 0, "files": 0, "media": 0}
+        with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            chats = db.execute("SELECT COUNT(*) FROM chats").fetchone()[0] if "chats" in tables else 0
+            messages = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] if "messages" in tables else 0
+        files = [p for p in MEDIA_DIR.rglob("*") if _visible_file(p) and p != DB_PATH and not p.name.endswith(("-wal", "-shm"))]
+        media = sum(p.suffix.lower() in {".jpg",".jpeg",".png",".webp",".gif",".mp4",".mov",".mkv",".webm",".ogg",".mp3",".m4a",".wav",".aac",".opus"} for p in files)
+        return {"chats": chats, "messages": messages, "files": len(files), "media": media}
+
+    def _recent_chats(self, query):
+        try:
+            limit = min(50, max(1, int(query.get("limit", ["20"])[0])))
+        except ValueError:
+            self._json({"error": "Límite no válido."}, 400); return
+        if not DB_PATH.exists():
+            self._json({"items": []}); return
+        try:
+            with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True, timeout=2)) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"chats", "messages"}.issubset(tables):
+                    self._json({"items": []}); return
+                message_columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+                media_expr = "m.media_type" if "media_type" in message_columns else "NULL"
+                rows = db.execute(f"""SELECT c.jid, c.name, m.timestamp, m.content, {media_expr}
+                    FROM chats c LEFT JOIN messages m ON m.rowid=(
+                        SELECT m2.rowid FROM messages m2 WHERE m2.chat_jid=c.jid
+                        ORDER BY m2.timestamp DESC, m2.rowid DESC LIMIT 1)
+                    ORDER BY CASE WHEN m.timestamp IS NULL THEN 1 ELSE 0 END,
+                             m.timestamp DESC, COALESCE(c.name,'') COLLATE NOCASE
+                    LIMIT ?""", (limit,)).fetchall()
+            items, index = [], {}
+            for jid, name, timestamp, content, media_type in rows:
+                cid = hmac.new(_MEDIA_SECRET, f"chat:{jid}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+                index[cid] = jid
+                snippet = (content or "").strip() or ("Adjunto" if media_type else "Sin mensajes aún")
+                if len(snippet) > 160:
+                    snippet = snippet[:157].rstrip() + "…"
+                items.append({"id": cid, "name": _clean_chat_name(name, jid), "snippet": snippet,
+                              "timestamp": timestamp or ""})
+            with _MEDIA_LOCK:
+                _CHAT_INDEX.clear()
+                _CHAT_INDEX.update(index)
+            self._json({"items": items})
+        except sqlite3.Error:
+            self._json({"error": "No se pudo leer el resumen de chats."}, 500)
+
+    def _chat_messages(self, query):
+        chat_id = query.get("id", [""])[0]
+        if not re.fullmatch(r"[a-f0-9]{24}", chat_id):
+            self._json({"error": "Chat no disponible."}, 404); return
+        with _MEDIA_LOCK:
+            jid = _CHAT_INDEX.get(chat_id)
+        if not jid or not DB_PATH.exists():
+            self._json({"error": "Chat no disponible."}, 404); return
+        try:
+            with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True, timeout=2)) as db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+                required = {"chat_jid", "timestamp", "content", "is_from_me"}
+                if not required.issubset(columns):
+                    self._json({"items": []}); return
+                media_expr = "media_type" if "media_type" in columns else "NULL"
+                rows = db.execute(f"""SELECT timestamp,content,is_from_me,{media_expr}
+                    FROM messages WHERE chat_jid=? ORDER BY timestamp DESC,rowid DESC LIMIT 5""", (jid,)).fetchall()
+            items = []
+            for timestamp, content, is_from_me, media_type in reversed(rows):
+                text = (content or "").strip() or ("Adjunto" if media_type else "Mensaje")
+                if len(text) > 180:
+                    text = text[:177].rstrip() + "…"
+                items.append({"timestamp": timestamp or "", "text": text,
+                              "from": "Tú" if is_from_me else "Chat"})
+            self._json({"items": items})
+        except sqlite3.Error:
+            self._json({"error": "No se pudo leer el chat."}, 500)
+
+    def _gallery(self, query):
+        try:
+            page = int(query.get("page", ["0"])[0])
+            kind = query.get("type", ["all"])[0]
+            if not 0 <= page <= 100000 or kind not in {"all","image","video","audio","document"}:
+                raise ValueError
+        except ValueError:
+            self._json({"error": "Filtro o página no válidos."}, 400); return
+        local_files = {}
+        if MEDIA_DIR.exists():
+            for entry in MEDIA_DIR.rglob("*"):
+                try:
+                    if entry.is_symlink():
+                        continue
+                    resolved = entry.resolve(strict=True)
+                    if _visible_file(resolved) and resolved != DB_PATH:
+                        local_files[str(resolved)] = resolved
+                except (OSError, RuntimeError):
+                    continue
+
+        items = []
+        matched = set()
+        if DB_PATH.exists():
+            try:
+                with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True)) as db:
+                    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if "messages" in tables:
+                        columns = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+                        if {"id", "chat_jid", "media_type", "filename"}.issubset(columns):
+                            rows = db.execute("""SELECT id,chat_jid,media_type,filename FROM messages
+                                WHERE COALESCE(media_type,'')<>'' OR COALESCE(filename,'')<>''
+                                ORDER BY timestamp DESC""").fetchall()
+                            for message_id, chat_jid, media_type, filename in rows:
+                                category = media_type if media_type in {"image","video","audio","document","sticker"} else "document"
+                                if category == "sticker":
+                                    category = "image"
+                                ext = _MEDIA_TYPE_EXT.get(media_type, "")
+                                safe_chat = re.sub(r"[^A-Za-z0-9._-]", "_", chat_jid or "")
+                                legacy_chat = (chat_jid or "").replace(":", "_").replace("/", "_").replace("\\", "_")
+                                raw_name = (filename or f"{re.sub(r'[^A-Za-z0-9._-]', '_', message_id or 'attachment')}{ext}").replace("\\", "/")
+                                safe_name = Path(raw_name).name
+                                candidates = [MEDIA_DIR / folder / safe_name for folder in dict.fromkeys((safe_chat, legacy_chat)) if folder]
+                                found = None
+                                for candidate in candidates:
+                                    try:
+                                        resolved = candidate.resolve(strict=True)
+                                        if resolved.is_relative_to(MEDIA_DIR) and _visible_file(resolved):
+                                            found = resolved
+                                            break
+                                    except (OSError, RuntimeError):
+                                        continue
+                                if found:
+                                    if str(found) in matched:
+                                        continue
+                                    matched.add(str(found))
+                                    category = _file_kind(found)
+                                    if kind != "all" and kind != category:
+                                        continue
+                                    fid, cap = _media_capability(found)
+                                    url = f"/media/{fid}?cap={cap}"
+                                    items.append({"available": True, "name": found.name, "kind": category,
+                                        "mime_type": mimetypes.guess_type(found.name)[0] or "application/octet-stream",
+                                        "size_label": f"{found.stat().st_size:,} bytes",
+                                        "url": url, "download_url": url + "&download=1",
+                                        "download_name": found.name, "mtime": found.stat().st_mtime})
+                                elif kind == "all" or kind == category:
+                                    display_name = safe_name if filename else f"Adjunto sin descargar ({media_type or 'archivo'})"
+                                    items.append({"available": False, "name": display_name,
+                                        "kind": category, "mime_type": mimetypes.guess_type(display_name)[0] or "application/octet-stream",
+                                        "status": "No descargado localmente"})
+            except sqlite3.Error:
+                pass
+
+        for resolved in local_files.values():
+            if str(resolved) in matched:
+                continue
+            category = _file_kind(resolved)
+            if kind != "all" and kind != category:
+                continue
+            fid, cap = _media_capability(resolved)
+            url = f"/media/{fid}?cap={cap}"
+            items.append({"available": True, "name": resolved.name, "kind": category,
+                "mime_type": mimetypes.guess_type(resolved.name)[0] or "application/octet-stream",
+                "size_label": f"{resolved.stat().st_size:,} bytes",
+                "url": url, "download_url": url + "&download=1",
+                "download_name": resolved.name, "mtime": resolved.stat().st_mtime})
+        items.sort(key=lambda item: (not item["available"], -item.get("mtime", 0), item["name"].casefold()))
+        total = len(items)
+        size = 24
+        selected = items[page*size:(page+1)*size]
+        self._json({"items": selected, "total": total,
+                    "available": sum(1 for item in items if item["available"]),
+                    "not_downloaded": sum(1 for item in items if not item["available"]),
+                    "more": (page+1)*size < total})
+
+    def _live_websocket(self):
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc.lower() != self.headers.get("Host", "").lower():
+            self._json({"error":"Origen no permitido."},403); return
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        try:
+            valid_key = len(base64.b64decode(key, validate=True)) == 16
+        except ValueError:
+            valid_key = False
+        if (self.headers.get("Upgrade", "").lower() != "websocket"
+                or "upgrade" not in {x.strip().lower() for x in self.headers.get("Connection", "").split(",")}
+                or self.headers.get("Sec-WebSocket-Version") != "13" or not valid_key):
+            self._json({"error":"WebSocket requerido."},400); return
+        peer = queue.Queue(maxsize=10)
+        with _LIVE_LOCK:
+            if len(_LIVE_CLIENTS) >= 16:
+                self._json({"error":"Demasiadas conexiones."},503); return
+            _LIVE_CLIENTS.add(peer)
+        try:
+            self.protocol_version = "HTTP/1.1"
+            self.send_response_only(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            sock = self.connection
+            sock.settimeout(3)
+            last_ping = time.monotonic()
+            while True:
+                ready, _, _ = select.select([sock], [], [], 0.1)
+                if ready and not _ws_control(sock):
+                    break
+                while True:
+                    try:
+                        data = peer.get_nowait()
+                    except queue.Empty:
+                        break
+                    sock.sendall(_ws_frame(1, data))
+                if time.monotonic() - last_ping >= 20:
+                    sock.sendall(_ws_frame(9))
+                    last_ping = time.monotonic()
+        except (OSError, ConnectionError):
+            pass
+        finally:
+            with _LIVE_LOCK:
+                _LIVE_CLIENTS.discard(peer)
+
     def do_GET(self):
-        if self.path == "/code":
-            self._send(_latest["code"].encode(), "text/plain")
-        elif self.path.startswith("/qr.png"):
+        if not self._authorized():
+            self._deny(); return
+        path, _, raw_query = self.path.partition("?")
+        query = urllib.parse.parse_qs(raw_query)
+        if path == "/code":
+            self._send(_latest["code"].encode(), "text/plain; charset=utf-8")
+        elif path == "/qr.png":
             code = _latest["code"]
             if not code:
-                self.send_response(404); self.end_headers(); return
+                self._send(b"", "image/png", 404); return
             self._send(render_png(code), "image/png")
+        elif path == "/api/connection":
+            self._json(_bridge_status())
+        elif path == "/api/dashboard":
+            try: self._json(self._counts())
+            except sqlite3.Error: self._json({"error":"No se pudo consultar la base local."},500)
+        elif path == "/api/events":
+            self._json(dashboard_hooks.list_events(str(DB_PATH)))
+        elif path == "/api/hooks/live":
+            self._live_websocket()
+        elif path == "/api/hooks":
+            self._json(dashboard_hooks.list_hooks(str(DB_PATH)))
+        elif path == "/api/gallery":
+            self._gallery(query)
+        elif path == "/api/recent-chats":
+            self._recent_chats(query)
+        elif path == "/api/chat-messages":
+            self._chat_messages(query)
+        elif path == "/api/mcp-clients":
+            self._json(mcp_client_registry.dashboard_clients(str(DB_PATH)))
+        elif path == "/api/mcp-catalog":
+            self._json(mcp_client_registry.dashboard_catalog(str(DB_PATH)))
+        elif path.startswith("/media/"):
+            try:
+                file_id = path[len("/media/"):]
+                if "/" in file_id or "\\" in file_id:
+                    raise ValueError
+                caps = query.get("cap", [])
+                if len(caps) != 1:
+                    raise ValueError
+                target = _resolve_media(file_id, caps[0])
+                if target is None:
+                    raise ValueError
+                self._send_file(target, download=query.get("download") == ["1"])
+            except (OSError, ValueError, RuntimeError):
+                self._json({"error":"Archivo no encontrado."},404)
         else:
-            self._send(PAGE.encode(), "text/html; charset=utf-8")
+            if path in ("/", "/dashboard", "/qr", "/hooks", "/galeria", "/mcp-panel"):
+                self._send(PAGE.encode(), "text/html; charset=utf-8")
+            else:
+                self._json({"error":"No encontrado."},404)
 
     def do_POST(self):
-        if self.path == "/start":
+        path = urllib.parse.urlsplit(self.path).path
+        test_key_ok = (path in ("/api/hooks/test", "/hooks/test") and bool(WEB_TOKEN)
+                       and secrets.compare_digest(self.headers.get("x-api-key", ""), WEB_TOKEN))
+        if not (self._authorized() or test_key_ok):
+            self._deny(); return
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc.lower() != self.headers.get("Host", "").lower():
+            self._json({"error":"Origen no permitido."},403); return
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ("/api/hooks/test", "/hooks/test"):
+            try:
+                _broadcast_hook_event(self._body())
+                self._json({"received": True}, 200)
+            except ValueError as exc: self._json({"error":str(exc)},400)
+        elif path == "/api/hooks":
+            try:
+                hook_id = dashboard_hooks.save_hook(str(DB_PATH), self._body())
+                self._json({"id": hook_id}, 201)
+            except (ValueError, KeyError) as exc: self._json({"error":str(exc)},400)
+            except Exception: self._json({"error":"No se pudo guardar el webhook."},500)
+        elif path == "/start":
+            try: length = int(self.headers.get("Content-Length", "0"))
+            except ValueError: self._json({"error":"Content-Length no válido."},400); return
+            if length < 0 or length > 16384:
+                self._json({"error":"Petición demasiado grande."},413); return
+            if length:
+                self.rfile.read(length)
             _latest["code"] = ""          # drop any stale code before pairing
             status, body = _bridge_post("/login")
             self._send(body, "application/json")
-        elif self.path == "/stop":
+        elif path == "/stop":
+            try: length = int(self.headers.get("Content-Length", "0"))
+            except ValueError: self._json({"error":"Content-Length no válido."},400); return
+            if length < 0 or length > 16384:
+                self._json({"error":"Petición demasiado grande."},413); return
+            if length:
+                self.rfile.read(length)
             status, body = _bridge_post("/logout")
             _latest["code"] = ""
             self._send(body, "application/json")
         else:
-            self._send(b'{"error":"not found"}', "application/json")
+            self._json({"error":"No encontrado."},404)
+
+    def do_PUT(self):
+        if not self._authorized(): self._deny(); return
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc.lower() != self.headers.get("Host", "").lower():
+            self._json({"error":"Origen no permitido."},403); return
+        path = urllib.parse.urlsplit(self.path).path
+        if not path.startswith("/api/hooks/"): self._json({"error":"No encontrado."},404); return
+        try: self._json({"id":dashboard_hooks.save_hook(str(DB_PATH),self._body(),urllib.parse.unquote(path.rsplit("/",1)[1]))})
+        except (ValueError,KeyError) as exc: self._json({"error":str(exc)},400)
+        except Exception: self._json({"error":"No se pudo actualizar el webhook."},500)
+
+    def do_PATCH(self):
+        if not self._authorized(): self._deny(); return
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc.lower() != self.headers.get("Host", "").lower():
+            self._json({"error":"Origen no permitido."},403); return
+        path = urllib.parse.urlsplit(self.path).path
+        if not path.startswith("/api/hooks/"): self._json({"error":"No encontrado."},404); return
+        try:
+            ok=dashboard_hooks.set_enabled(str(DB_PATH),urllib.parse.unquote(path.rsplit("/",1)[1]),self._body().get("enabled"))
+            self._json({"ok":ok},200 if ok else 404)
+        except ValueError as exc: self._json({"error":str(exc)},400)
+
+    def do_DELETE(self):
+        if not self._authorized(): self._deny(); return
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc.lower() != self.headers.get("Host", "").lower():
+            self._json({"error":"Origen no permitido."},403); return
+        path=urllib.parse.urlsplit(self.path).path
+        if not path.startswith("/api/hooks/"): self._json({"error":"No encontrado."},404); return
+        dashboard_hooks.delete_hook(str(DB_PATH),urllib.parse.unquote(path.rsplit("/",1)[1]))
+        self._json({"ok":True})
 
 if __name__ == "__main__":
+    if WEB_HOST not in ("127.0.0.1", "localhost", "::1") and not WEB_TOKEN:
+        raise SystemExit("WHATSAPP_WEB_TOKEN is required when the dashboard is not loopback-only.")
     threading.Thread(target=tail_logs, daemon=True).start()
     print(f"Open http://localhost:{PORT} in your browser")
-    with socketserver.ThreadingTCPServer(("127.0.0.1", PORT), Handler) as httpd:
+    with socketserver.ThreadingTCPServer((WEB_HOST, PORT), Handler) as httpd:
         httpd.serve_forever()

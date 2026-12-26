@@ -25,7 +25,7 @@ This fork rewrites the project into a **single, dockerized Python service** (no 
 - **One container, one language.** The WhatsApp bridge is reimplemented in Python on [neonize](https://github.com/krypton-byte/neonize) (which embeds `whatsmeow`), running in a background thread inside the same process as the MCP server. No Go toolchain, no CGO, no `localhost` HTTP hop between components.
 - **Dockerized.** `docker compose up -d --build` builds and runs everything. Session + message history persist in a host folder you choose (set `PATH_DIR_DATA_WHATSAPPMCP` in `.env`), bind-mounted into the container.
 - **On-demand pairing.** The bridge does **not** generate QR codes on startup — it idles until you ask it to pair (`POST /api/login`), so an unattended instance never racks up WhatsApp linking attempts.
-- **Browser QR page.** A small helper (`qr-server.py`) serves the rotating pairing QR at `http://localhost:8765` with explicit Generate/Stop buttons.
+- **Local dashboard + QR page.** `qr-server.py` serves the rotating pairing QR and local dashboard at `http://localhost:8765`; `/dashboard`, `/qr`, `/hooks`, and `/galeria` are direct, reloadable routes.
 - **Streamable-HTTP MCP.** The MCP server runs as a persistent endpoint at `http://localhost:8001/mcp` (configurable; `stdio` still supported via `MCP_TRANSPORT`).
 - **Contact/group name resolution + history sync** so chats show real names and recent history is backfilled on link.
 
@@ -37,7 +37,7 @@ docker compose up -d --build          # build + run the single container
 
 # serve the QR pairing page (uv injects the one dependency, no global install):
 uv run --with "qrcode[pil]" python qr-server.py
-# open http://localhost:8765 -> Generate QR code -> scan with WhatsApp
+# open http://localhost:8765 -> dashboard; use /qr to pair when needed
 ```
 
 Then point your MCP client at `http://localhost:8001/mcp` (Cursor: `{"url": "..."}`; Claude Desktop: add as a custom connector or via `mcp-remote`).
@@ -80,11 +80,11 @@ Then point your MCP client at `http://localhost:8001/mcp` (Cursor: `{"url": "...
 
 4. **Pair your WhatsApp (first run / re-authentication)**
 
-   Start the QR page and open it in your browser:
+   Start the local dashboard and open it in your browser:
 
    ```bash
    uv run --with "qrcode[pil]" python qr-server.py
-   # open http://localhost:8765
+   # open http://localhost:8765/qr -> Generate QR code -> scan with WhatsApp
    ```
 
    Click **Generate QR code**, then on your phone go to **WhatsApp → Settings → Linked Devices → Link a Device** and scan. The code rotates every ~20s; click **Stop** as soon as you're paired (each displayed code is a fresh linking attempt, and too many in a row makes WhatsApp say "couldn't link device, try again later").
@@ -130,7 +130,7 @@ Everything runs in **one process inside one container**:
 
 2. **Python MCP server** (`whatsapp-mcp-server/main.py`): a [FastMCP](https://github.com/modelcontextprotocol/python-sdk) server exposing the tools below over streamable-HTTP. It reads WhatsApp data through `whatsapp.py`, a thin query layer over the same SQLite database the bridge writes.
 
-3. **QR page** (`qr-server.py`): a host-side helper that tails the container logs for the rotating pairing code and renders it as a PNG at `http://localhost:8765`. Run it only while pairing.
+3. **Local dashboard** (`qr-server.py`): a host-side helper that tails the container logs for the rotating pairing code, renders it at `/qr`, and serves the aggregate dashboard, hook manager, and local media gallery on the same port.
 
 ### Data Storage
 
@@ -152,6 +152,11 @@ These are set in `docker-compose.yml` / the `Dockerfile` and rarely need changin
 | `FASTMCP_HOST` / `FASTMCP_PORT` | `0.0.0.0` / `8000` | Bind address/port for the MCP endpoint |
 | `WHATSAPP_STORE_DIR` | `/app/whatsapp-mcp-server/store` | Where the bridge reads/writes data |
 | `WHATSAPP_CONTROL_PORT` | `8080` | Port for the login control API |
+| `WHATSAPP_QR_PORT` | `8765` | Local dashboard and QR page port |
+| `WHATSAPP_QR_HOST` | `127.0.0.1` | Dashboard bind host (loopback by default) |
+| `WHATSAPP_WEB_TOKEN` | _(unset)_ | Required bearer token / Basic password if binding beyond loopback |
+| `WHATSAPP_WEBHOOK_URL` | _(unset)_ | Legacy webhook destination; imported idempotently into the SQLite hook registry |
+| `WHATSAPP_WEBHOOK_API_KEY` | _(unset)_ | Legacy webhook key; stored locally and never returned by the management API |
 
 ## Usage
 
@@ -176,6 +181,19 @@ Claude can access the following tools to interact with WhatsApp:
 - **create_group**: Create a new WhatsApp group (empty by default, returning an invite link; optionally add participants)
 - **create_channel**: Create a new WhatsApp Channel (a one-way broadcast feed)
 - **update_group_participants**: Add, remove, promote, or demote participants in an existing group
+
+### Local dashboard
+
+The QR helper serves a compact no-framework UI on the same port:
+
+- `/` and `/dashboard`: aggregate counts and expandable recent chats, refreshed every 30 seconds.
+- `/qr`: explicit Generate/Stop pairing flow; the navigation shows the live connection state (red when disconnected/unlinked, green when connected).
+- `/hooks`: catalogued events and persistent HTTP destinations (add/edit/delete, enable/disable, multiple destinations per event). Delivery uses a deduplicated SQLite outbox with bounded exponential retry. The collapsible received-events monitor uses a WebSocket (/api/hooks/live) while Hooks is open, displaying up to 10 arrivals in the browser only. Configure the copyable POST `/hooks/test` destination (`/api/hooks/test` is an alias) to verify actual HTTP delivery. The browser displays the complete received JSON in an expandable object tree, including message text and identifiers when present. Message events include the text field; use trusted destinations only. No test events are retained by the server, replayed or dispatched onwards. Transport credentials are not included in the event monitor. If access requires a panel token, supply it as the webhook key.
+  Administrator-configured HTTP(S) destinations can include localhost and LAN addresses; saving a hook does not contact the destination. Restrict panel access to trusted administrators.
+- `/galeria`: locally downloaded media/documents with type filtering and 24-item pagination.
+- `/mcp-panel`: compact client session list and declared MCP routes/tools.
+
+The dashboard binds to loopback by default. A non-loopback bind requires `WHATSAPP_WEB_TOKEN`; requests are authenticated and cross-origin mutations are rejected. Administrator-configured HTTP(S) webhook destinations may use local/private/reserved addresses; redirects are not followed. The UI never returns stored API keys and does not execute user-supplied code.
 
 ### Media Handling Features
 

@@ -10,12 +10,14 @@ Everything runs inside the MCP server process — one language, one container.
 """
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import traceback
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import dashboard_hooks
 
 from neonize.client import NewClient
 from neonize.events import (
@@ -39,6 +41,9 @@ os.makedirs(STORE_DIR, exist_ok=True)
 MESSAGES_DB_PATH = os.path.join(STORE_DIR, "messages.db")
 SESSION_DB_PATH = os.path.join(STORE_DIR, "session.db")
 CONTROL_PORT = int(os.environ.get("WHATSAPP_CONTROL_PORT", "8080"))
+WEBHOOK_URL = os.environ.get("WHATSAPP_WEBHOOK_URL", "").strip()
+WEBHOOK_API_KEY = os.environ.get("WHATSAPP_WEBHOOK_API_KEY", "").strip()
+_webhook_wakeup = threading.Event()
 
 # ---------------------------------------------------------------------------
 # Module state
@@ -70,9 +75,15 @@ def _init_db():
         conn.execute(
             """CREATE TABLE IF NOT EXISTS contacts (
                 jid TEXT PRIMARY KEY,
-                name TEXT
+                name TEXT,
+                phone_number TEXT
             )"""
         )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(contacts)")}
+        if "phone_number" not in columns:
+            conn.execute("ALTER TABLE contacts ADD COLUMN phone_number TEXT")
+        conn.execute("""CREATE TABLE IF NOT EXISTS lid_mappings (
+            lid_jid TEXT PRIMARY KEY, phone_jid TEXT NOT NULL)""")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS messages (
                 id TEXT,
@@ -91,6 +102,15 @@ def _init_db():
         conn.commit()
     finally:
         conn.close()
+    dashboard_hooks.init_db(MESSAGES_DB_PATH, WEBHOOK_URL, WEBHOOK_API_KEY)
+
+
+def _emit_event(event_name, payload, dedupe_key):
+    try:
+        if dashboard_hooks.enqueue(MESSAGES_DB_PATH, event_name, payload, dedupe_key):
+            _webhook_wakeup.set()
+    except Exception as exc:
+        print(f"[bridge] event enqueue failed ({type(exc).__name__})", flush=True)
 
 
 def _ts_to_str(ts) -> str:
@@ -285,6 +305,10 @@ def _handle_history_sync(client, event: HistorySyncEv):
             print(f"[bridge] history sync: stored {total} messages "
                   f"across {len(convs)} conversations", flush=True)
             _apply_names_to_db()
+            _emit_event("message.history_imported", {
+                "event": "message.history_imported", "message_count": total,
+                "conversation_count": len(convs), "timestamp": datetime.now().isoformat(),
+            }, f"history:{total}:{int(time.time() // 300)}")
     except Exception:
         print("[bridge] history sync error:\n" + traceback.format_exc(), flush=True)
 
@@ -294,6 +318,12 @@ def _handle_message(client, event: MessageEv):
         src = event.Info.MessageSource
         chat_jid = Jid2String(src.Chat)
         sender = Jid2String(src.Sender) if src.Sender.User else chat_jid
+        alternate = getattr(src, "SenderAlt", None)
+        sender_alt = Jid2String(alternate) if alternate is not None and alternate.User else ""
+        sender_phone = (sender if sender.endswith("@s.whatsapp.net") else
+                        sender_alt if sender_alt.endswith("@s.whatsapp.net") else "")
+        if sender.endswith("@lid") and sender_phone:
+            _persist_contact(sender, sender_phone, _resolve_name(sender) or event.Info.Pushname or "")
         ts_str = _ts_to_str(event.Info.Timestamp)
         text, media_type, filename = _extract(event.Message)
         pushname = event.Info.Pushname or ""
@@ -304,12 +334,22 @@ def _handle_message(client, event: MessageEv):
         if pushname and sender not in _names:
             _names[sender] = pushname
         raw_blob = event.Message.SerializeToString()
+        message_type = _message_type(event.Message, text, media_type)
 
         _upsert_chat(chat_jid, chat_name, ts_str)
         _store_message(
             event.Info.ID, chat_jid, sender, text or "", ts_str,
             src.IsFromMe, media_type, filename, raw_blob,
         )
+        if not message_type.startswith("protocol."):
+            _emit_event("message.sent" if src.IsFromMe else "message.received", {
+                "event": "message.sent" if src.IsFromMe else "message.received",
+                "message_id": event.Info.ID, "chat_jid": chat_jid, "sender_jid": sender,
+                "timestamp": ts_str, "name": pushname or _resolve_name(sender) or None,
+                "phone": sender_phone.split("@", 1)[0] if sender_phone else None,
+                "message_type": message_type, "is_from_me": bool(src.IsFromMe),
+                "text": text or "",
+            }, f"message:{event.Info.ID}:{chat_jid}")
     except Exception:
         print("[bridge] error handling message:\n" + traceback.format_exc(), flush=True)
 
@@ -332,6 +372,8 @@ def _build_client() -> NewClient:
         _connected = True
         _login_in_progress = False
         print("[bridge] connected to WhatsApp", flush=True)
+        _emit_event("connection.connected", {"event": "connection.connected",
+                    "timestamp": datetime.now().isoformat()}, f"connected:{int(time.time() // 60)}")
         # Load contacts + group names in the background once connected.
         threading.Thread(target=_load_directory, daemon=True).start()
 
@@ -349,6 +391,8 @@ def _build_client() -> NewClient:
         global _connected
         _connected = False
         print("[bridge] logged out — re-pair required", flush=True)
+        _emit_event("connection.logged_out", {"event": "connection.logged_out",
+                    "timestamp": datetime.now().isoformat()}, f"logout:{int(time.time() // 60)}")
 
     @client.event(MessageEv)
     def _on_message(c, e):
@@ -390,6 +434,8 @@ def start_login() -> tuple[bool, str]:
         _login_in_progress = not _is_paired()
         _connect_thread = threading.Thread(target=_run_connection, daemon=True)
         _connect_thread.start()
+    _emit_event("pairing.started", {"event": "pairing.started",
+                "timestamp": datetime.now().isoformat()}, f"pairing:{time.time_ns()}")
     return True, "login started - watch for the QR code" if _login_in_progress else "resuming existing session"
 
 
@@ -441,6 +487,10 @@ def _record_outgoing(resp, jid_str, content, media_type=None, filename=None):
         _upsert_chat(jid_str, "", ts_str)
         _store_message(mid, jid_str, jid_str, content or "", ts_str, True,
                        media_type, filename, b"")
+        _emit_event("message.sent", {"event": "message.sent", "message_id": mid,
+                    "chat_jid": jid_str, "sender_jid": jid_str, "timestamp": ts_str,
+                    "message_type": media_type or ("text" if content else "unknown"),
+                    "is_from_me": True, "text": content or ""}, f"message:{mid}:{jid_str}")
     except Exception:
         print("[bridge] error recording outgoing:\n" + traceback.format_exc(), flush=True)
 
@@ -516,6 +566,8 @@ def create_group(recipient_name: str, participants=None) -> tuple[bool, str, "di
         info = _client.create_group(recipient_name, jids)
         gjid = Jid2String(info.JID)
         _upsert_chat(gjid, recipient_name, datetime.now().isoformat(sep=" "))
+        _emit_event("group.created", {"event": "group.created", "jid": gjid,
+                    "name": recipient_name, "participants_added": len(jids)}, f"group:{gjid}")
         invite = ""
         try:
             invite = _client.get_group_invite_link(info.JID)
@@ -540,6 +592,8 @@ def create_channel(recipient_name: str, description: str = "") -> tuple[bool, st
     try:
         meta = _client.create_newsletter(recipient_name, description or "", b"")
         cid = getattr(meta, "ID", "") or getattr(meta, "id", "") or ""
+        _emit_event("channel.created", {"event": "channel.created", "id": str(cid),
+                    "name": recipient_name}, f"channel:{cid}")
         return True, "channel created", {"id": str(cid), "name": recipient_name}
     except Exception as e:
         return False, f"create failed: {e}", None
@@ -560,6 +614,9 @@ def update_group_participants(group_jid: str, participants, action: str) -> tupl
         gjid = _to_jid(group_jid)
         jids = [_to_jid(p) for p in participants if p]
         _client.update_group_participants(gjid, jids, ParticipantChange(action))
+        _emit_event("group.participants_updated", {"event": "group.participants_updated",
+                    "group_jid": Jid2String(gjid), "action": action, "count": len(jids)},
+                    f"participants:{Jid2String(gjid)}:{action}:{time.time_ns()}")
         return True, f"{action} applied to {len(jids)} participant(s)", {
             "group_jid": Jid2String(gjid),
             "action": action,
@@ -590,11 +647,24 @@ def download_media(message_id: str, chat_jid: str) -> "str | None":
         msg.ParseFromString(raw_blob)
         ext = {"image": ".jpg", "video": ".mp4", "audio": ".ogg",
                "document": "", "sticker": ".webp"}.get(media_type, "")
-        chat_dir = os.path.join(STORE_DIR, chat_jid.replace(":", "_").replace("/", "_"))
+        chat_dir_name = re.sub(r"[^A-Za-z0-9._-]", "_", chat_jid)
+        if chat_dir_name in ("", ".", ".."):
+            return None
+        store_root = os.path.realpath(STORE_DIR)
+        chat_dir = os.path.realpath(os.path.join(store_root, chat_dir_name))
+        if os.path.commonpath((store_root, chat_dir)) != store_root:
+            return None
         os.makedirs(chat_dir, exist_ok=True)
-        name = filename or f"{message_id}{ext}"
-        out_path = os.path.join(chat_dir, name)
+        name = os.path.basename((filename or f"{message_id}{ext}").replace("\\", "/"))
+        if not name or name in (".", ".."):
+            return None
+        out_path = os.path.realpath(os.path.join(chat_dir, name))
+        if os.path.commonpath((chat_dir, out_path)) != chat_dir:
+            return None
         _client.download_any(msg, out_path)
+        _emit_event("message.media_downloaded", {"event": "message.media_downloaded",
+                    "message_id": message_id, "chat_jid": chat_jid,
+                    "filename": os.path.basename(out_path)}, f"download:{message_id}:{chat_jid}")
         return out_path
     except Exception:
         print("[bridge] download error:\n" + traceback.format_exc(), flush=True)
@@ -647,6 +717,7 @@ def start():
     otherwise wait for an explicit /api/login (no QR codes on idle)."""
     global _client
     _init_db()
+    threading.Thread(target=_webhook_worker, daemon=True).start()
     _client = _build_client()
     _start_control_server()
     if _is_paired():
@@ -655,3 +726,47 @@ def start():
     else:
         print("[bridge] no session yet — POST /api/login to pair "
               "(no QR codes generated until then)", flush=True)
+
+
+def _message_type(msg: WAMessage, text: str, media_type: str | None) -> str:
+    if media_type:
+        return media_type
+    if text:
+        return "text"
+    if msg.HasField("protocolMessage"):
+        protocol = msg.protocolMessage
+        field = protocol.DESCRIPTOR.fields_by_name["type"]
+        enum_value = field.enum_type.values_by_number.get(protocol.type)
+        return "protocol." + (enum_value.name.lower() if enum_value else str(protocol.type))
+    fields = [field.name for field, _ in msg.ListFields() if field.name != "messageContextInfo"]
+    return fields[0] if fields else "unknown"
+
+
+def _persist_contact(jid: str, phone_jid: str = "", name: str = "") -> None:
+    phone = phone_jid.split("@", 1)[0] if phone_jid.endswith("@s.whatsapp.net") else ""
+    with _db_lock:
+        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        try:
+            conn.execute("""INSERT INTO contacts (jid,name,phone_number) VALUES (?,?,?)
+                ON CONFLICT(jid) DO UPDATE SET
+                name=COALESCE(NULLIF(excluded.name,''),contacts.name),
+                phone_number=COALESCE(NULLIF(excluded.phone_number,''),contacts.phone_number)""",
+                         (jid, name or None, phone or None))
+            if jid.endswith("@lid") and phone_jid:
+                conn.execute("""INSERT INTO lid_mappings(lid_jid,phone_jid) VALUES (?,?)
+                    ON CONFLICT(lid_jid) DO UPDATE SET phone_jid=excluded.phone_jid""",
+                             (jid, phone_jid))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _webhook_worker():
+    while True:
+        try:
+            if dashboard_hooks.deliver_one(MESSAGES_DB_PATH):
+                continue
+        except Exception as exc:
+            print(f"[bridge] webhook worker error ({type(exc).__name__})", flush=True)
+        _webhook_wakeup.wait(2)
+        _webhook_wakeup.clear()

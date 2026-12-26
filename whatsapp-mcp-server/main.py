@@ -345,4 +345,36 @@ if __name__ == "__main__":
     # Set MCP_TRANSPORT=streamable-http to run a persistent networked server;
     # host/port are read from FASTMCP_HOST / FASTMCP_PORT.
     transport = os.environ.get("MCP_TRANSPORT", "stdio")
-    mcp.run(transport=transport)
+    store_dir = os.environ.get(
+        "WHATSAPP_STORE_DIR",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "store"),
+    )
+    import asyncio
+    import logging
+    from mcp_client_registry import MCPClientObserver, init_registry, publish_catalog
+    stateful_http = transport == "streamable-http" and not mcp.settings.stateless_http
+    init_registry(os.path.join(store_dir, "messages.db"), transport, stateful_http)
+    if transport == "streamable-http":
+        import uvicorn
+        app = mcp.streamable_http_app()
+        try:
+            asyncio.run(publish_catalog(os.path.join(store_dir, "messages.db"), mcp, transport, app))
+        except Exception:
+            logging.getLogger(__name__).exception("Could not publish MCP dashboard catalog")
+        observed_app = MCPClientObserver(
+            app, mcp, os.path.join(store_dir, "messages.db"),
+            route=mcp.settings.streamable_http_path,
+        )
+        uvicorn.run(
+            observed_app,
+            host=mcp.settings.host,
+            port=mcp.settings.port,
+            log_level=mcp.settings.log_level.lower(),
+        )
+    else:
+        try:
+            catalog_app = mcp.sse_app() if transport == "sse" else None
+            asyncio.run(publish_catalog(os.path.join(store_dir, "messages.db"), mcp, transport, catalog_app))
+        except Exception:
+            logging.getLogger(__name__).exception("Could not publish MCP dashboard catalog")
+        mcp.run(transport=transport)
