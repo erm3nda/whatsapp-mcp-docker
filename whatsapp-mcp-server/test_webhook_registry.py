@@ -66,22 +66,49 @@ class BridgeWebhookTests(unittest.TestCase):
             db.commit()
         self.assertTrue(bridge._auto_download_images())
 
-    def test_auto_image_download_dispatches_only_after_enabled_fixture_message(self):
-        image=bridge.WAMessage()
-        image.imageMessage.SetInParent()
+    def test_auto_attachment_download_dispatches_all_live_media_only_when_enabled(self):
+        constructors=("imageMessage","videoMessage","audioMessage","documentMessage","stickerMessage")
         jid=bridge.build_jid("456","s.whatsapp.net")
-        event=SimpleNamespace(Message=image,Info=SimpleNamespace(
-            MessageSource=SimpleNamespace(Chat=jid,Sender=jid,IsGroup=False,IsFromMe=False),
-            ID="fixture-image",Timestamp=2,Pushname="Fixture"))
-        with patch.object(bridge,"_auto_download_images",return_value=False), \
+        for field in constructors:
+            with self.subTest(field=field):
+                message=bridge.WAMessage()
+                getattr(message,field).SetInParent()
+                event=SimpleNamespace(Message=message,Info=SimpleNamespace(
+                    MessageSource=SimpleNamespace(Chat=jid,Sender=jid,IsGroup=False,IsFromMe=False),
+                    ID="fixture-"+field,Timestamp=2,Pushname="Fixture"))
+                with patch.object(bridge,"_auto_download_attachments",return_value=False), \
+                     patch("whatsapp_bridge.threading.Thread") as thread:
+                    bridge._handle_message(None,event)
+                    thread.assert_not_called()
+                with patch.object(bridge,"_auto_download_attachments",return_value=True), \
+                     patch("whatsapp_bridge.threading.Thread") as thread:
+                    bridge._handle_message(None,event)
+                    thread.assert_called_once()
+                    self.assertEqual(thread.call_args.kwargs["target"],bridge.download_media)
+
+    def test_document_extraction_preserves_original_filename_without_execution(self):
+        message=bridge.WAMessage()
+        message.documentMessage.fileName="original-fixture.png"
+        message.documentMessage.caption="fixture caption"
+        text,kind,name=bridge._extract(message)
+        self.assertEqual((text,kind,name),("fixture caption","document","original-fixture.png"))
+
+    def test_history_sync_does_not_bulk_download_existing_attachments(self):
+        message=bridge.WAMessage()
+        message.imageMessage.SetInParent()
+        history_message=SimpleNamespace(
+            message=SimpleNamespace(
+                message=message,key=SimpleNamespace(fromMe=False,participant="",ID="history-fixture"),
+                messageTimestamp=10,pushName="Fixture"))
+        conversation=SimpleNamespace(ID="fixture@s.whatsapp.net",name="",displayName="",
+                                     messages=[history_message])
+        event=SimpleNamespace(Data=SimpleNamespace(conversations=[conversation]))
+        with patch.object(bridge,"_store_message"),patch.object(bridge,"_upsert_chat"), \
+             patch.object(bridge,"_apply_names_to_db"),patch.object(bridge,"_emit_event"), \
+             patch.object(bridge,"_resolve_name",return_value="Fixture"), \
              patch("whatsapp_bridge.threading.Thread") as thread:
-            bridge._handle_message(None,event)
+            bridge._handle_history_sync(None,event)
             thread.assert_not_called()
-        with patch.object(bridge,"_auto_download_images",return_value=True), \
-             patch("whatsapp_bridge.threading.Thread") as thread:
-            bridge._handle_message(None,event)
-            thread.assert_called_once()
-            self.assertEqual(thread.call_args.kwargs["target"],bridge.download_media)
 
 
 if __name__ == "__main__":

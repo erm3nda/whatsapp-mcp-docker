@@ -361,7 +361,7 @@ def _handle_message(client, event: MessageEv):
             event.Info.ID, chat_jid, sender, text or "", ts_str,
             src.IsFromMe, media_type, filename, raw_blob,
         )
-        if media_type == "image" and _auto_download_images():
+        if media_type in {"image", "video", "audio", "document", "sticker"} and _auto_download_attachments():
             threading.Thread(target=download_media,args=(event.Info.ID,chat_jid),daemon=True).start()
         if not message_type.startswith("protocol."):
             _emit_event("message.sent" if src.IsFromMe else "message.received", {
@@ -727,7 +727,7 @@ def download_media(message_id: str, chat_jid: str) -> "str | None":
         return None
 
 
-def _auto_download_images() -> bool:
+def _auto_download_attachments() -> bool:
     conn=None
     try:
         conn=sqlite3.connect(f"file:{MESSAGES_DB_PATH}?mode=ro",uri=True,timeout=1)
@@ -737,6 +737,11 @@ def _auto_download_images() -> bool:
         return False
     finally:
         if conn: conn.close()
+
+
+def _auto_download_images() -> bool:
+    """Compatibility alias for older callers; the persisted flag covers all attachments."""
+    return _auto_download_attachments()
 
 
 # ---------------------------------------------------------------------------

@@ -47,10 +47,9 @@ WEB_HOST = os.environ.get("WHATSAPP_QR_HOST", "127.0.0.1")
 WEB_TOKEN = os.environ.get("WHATSAPP_WEB_TOKEN", "")
 _latest = {"code": ""}
 _SENSITIVE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".log", ".env", ".pem", ".key", ".p12", ".pfx"}
-_VISIBLE_SUFFIXES = {
-    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".mkv", ".avi", ".webm",
-    ".ogg", ".mp3", ".m4a", ".wav", ".aac", ".opus", ".pdf", ".doc", ".docx",
-    ".xls", ".xlsx", ".ppt", ".pptx",
+_BLOCKED_SUFFIXES = {
+    ".html", ".htm", ".xhtml", ".svg", ".js", ".mjs", ".css", ".php", ".asp", ".aspx",
+    ".exe", ".dll", ".com", ".scr", ".msi", ".bat", ".cmd", ".ps1", ".sh", ".py", ".jar",
 }
 _MEDIA_SECRET = secrets.token_bytes(32)
 _MEDIA_INDEX = {}
@@ -63,6 +62,12 @@ _MEDIA_EXTENSIONS = {
     "audio": {".ogg", ".mp3", ".m4a", ".wav", ".aac", ".opus"},
 }
 _MEDIA_TYPE_EXT = {"image": ".jpg", "video": ".mp4", "audio": ".ogg", "sticker": ".webp"}
+_IMAGE_SIGNATURES = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
 
 
 _LIVE_CLIENTS = set()
@@ -135,14 +140,44 @@ def _visible_file(path):
         rel = path.relative_to(MEDIA_DIR)
     except ValueError:
         return False
-    return (path.is_file() and not path.is_symlink() and path.suffix.lower() in _VISIBLE_SUFFIXES
+    return (path.is_file() and not path.is_symlink()
             and path.suffix.lower() not in _SENSITIVE_SUFFIXES
-            and path.name not in {"session.db", "messages.db"} and not any(part.startswith(".") for part in rel.parts))
+            and path.suffix.lower() not in _BLOCKED_SUFFIXES
+            and not path.name.lower().startswith(("session.db", "messages.db"))
+            and not any(part.startswith(".") for part in rel.parts))
 
 
 def _file_kind(path):
     suffix = path.suffix.lower()
+    if suffix in _MEDIA_EXTENSIONS["image"]:
+        try:
+            with path.open("rb") as source:
+                head = source.read(16)
+            if any(head.startswith(signature) for signature, _ in _IMAGE_SIGNATURES) or (
+                len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+            ):
+                return "image"
+        except OSError:
+            return "document"
+        return "document"
     return next((kind for kind, extensions in _MEDIA_EXTENSIONS.items() if suffix in extensions), "document")
+
+
+def _safe_mime(path):
+    """Only serve verified raster images inline; unknown documents stay opaque."""
+    try:
+        with path.open("rb") as source:
+            head = source.read(16)
+        for signature, mime in _IMAGE_SIGNATURES:
+            if head.startswith(signature):
+                return mime
+        if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            return "image/webp"
+    except OSError:
+        pass
+    if _file_kind(path) in {"audio", "video"}:
+        return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return "application/octet-stream"
 
 
 def _clean_chat_name(name, jid=""):
@@ -297,6 +332,86 @@ def _delete_token_rowid(token):
     if not match:
         return None
     return int(match.group(1))
+
+
+def _jid_query_variants(jid):
+    """Include phone-device JIDs that resolve to the same account/chat JID."""
+    variants = [jid]
+    if isinstance(jid, str) and jid.endswith("@s.whatsapp.net"):
+        user = jid.split("@", 1)[0].split(":", 1)[0]
+        if user.isdigit():
+            base = f"{user}@s.whatsapp.net"
+            if base not in variants:
+                variants.append(base)
+            return variants, f"{user}:*@s.whatsapp.net"
+    return variants, None
+
+
+def _contact_phone(jid, stored_phone, db, tables):
+    """Expose a phone only when backed by a phone JID or explicit LID mapping."""
+    def clean(value):
+        if not isinstance(value, str):
+            return ""
+        digits = re.sub(r"\D", "", value)
+        return digits if 5 <= len(digits) <= 15 else ""
+
+    if isinstance(jid, str) and jid.endswith("@s.whatsapp.net"):
+        number = clean(jid.split("@", 1)[0].split(":", 1)[0])
+        if number:
+            return number
+    if isinstance(jid, str) and jid.endswith("@lid") and "lid_mappings" in tables:
+        mapped = db.execute(
+            "SELECT phone_jid FROM lid_mappings WHERE lid_jid=?", (jid,)
+        ).fetchone()
+        if mapped and isinstance(mapped[0], str) and mapped[0].endswith("@s.whatsapp.net"):
+            number = clean(mapped[0].split("@", 1)[0].split(":", 1)[0])
+            if number:
+                return number
+    # A phone_number column is accepted only for a phone-addressed contact;
+    # it is not sufficient to turn an unresolved LID into a phone number.
+    return clean(stored_phone) if isinstance(jid, str) and jid.endswith("@s.whatsapp.net") else ""
+
+
+def _latest_nonprotocol_message(db, jid, columns):
+    if not {"chat_jid", "timestamp"}.issubset(columns):
+        return None
+    raw_expr = "raw_message" if "raw_message" in columns else "NULL"
+    content_expr = "content" if "content" in columns else "NULL"
+    media_expr = "media_type" if "media_type" in columns else "NULL"
+    filename_expr = "filename" if "filename" in columns else "NULL"
+    variants, device_pattern = _jid_query_variants(jid)
+    clauses = ["chat_jid IN (" + ",".join("?" for _ in variants) + ")"]
+    params = list(variants)
+    if device_pattern:
+        clauses.append("chat_jid GLOB ?")
+        params.append(device_pattern)
+    rows = db.execute(
+        f"""SELECT rowid,timestamp,{content_expr},{media_expr},{filename_expr},{raw_expr}
+            FROM messages WHERE {' OR '.join(clauses)}
+            ORDER BY timestamp DESC,rowid DESC""",
+        params,
+    )
+    for row in rows:
+        if not _is_nonhuman_protocol_event(row[5]):
+            return row
+    return None
+
+
+def _chat_display_for_message(db, chat_jid, stored_name, tables):
+    if not chat_jid:
+        return stored_name or "Chat"
+    variants, device_pattern = _jid_query_variants(chat_jid)
+    clauses = ["jid IN (" + ",".join("?" for _ in variants) + ")"]
+    params = list(variants)
+    if device_pattern:
+        clauses.append("jid GLOB ?")
+        params.append(device_pattern)
+    row = db.execute(
+        f"SELECT jid,name FROM chats WHERE {' OR '.join(clauses)} LIMIT 1", params
+    ).fetchone()
+    return _chat_display_name(db, row[0], row[1], tables) if row else _chat_display_name(
+        db, chat_jid, stored_name, tables
+    )
 
 
 def _resolve_delete_token(table, token, identity):
@@ -471,7 +586,7 @@ label{display:grid;gap:3px}.row{display:flex;gap:7px;align-items:center;flex-wra
 .hook-form{display:grid;grid-template-columns:minmax(145px,1.1fr) minmax(200px,2fr) minmax(150px,1.3fr) auto auto;gap:7px;align-items:end}.hook-form label{font-size:11px;color:var(--muted)}.hook-form input,.hook-form select{width:100%;font-size:12px}
 .table-wrap{width:100%;overflow-x:auto}table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{text-align:left;vertical-align:middle;border-top:1px solid var(--line);padding:6px 5px;overflow-wrap:anywhere}th{font-size:11px;color:var(--muted);font-weight:600}td.actions{white-space:nowrap}td.actions button{padding:4px 6px;margin:1px;font-size:11px}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px}.file-card{padding:8px;margin:0;min-width:0}.file-name{font-weight:600;overflow-wrap:anywhere}.file-meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere;margin-top:3px}
-.preview{width:100%;aspect-ratio:16/10;display:flex;align-items:center;justify-content:center;background:#0d120e;border-radius:6px;overflow:hidden;margin-bottom:6px}.preview img,.preview video{width:100%;height:100%;object-fit:cover}.preview video{background:#000}.preview.missing{flex-direction:column;gap:4px;color:#c2c9c3;text-align:center;padding:8px}.file-icon{font-size:27px;color:var(--green);font-weight:750}.audio-preview{width:100%;margin:7px 0}.file-actions{display:flex;gap:6px;margin-top:7px}.file-actions a{padding:4px 7px;border:1px solid #405045;border-radius:6px;font-size:11px}.pager{margin-top:8px}
+.preview{width:100%;aspect-ratio:16/10;display:flex;align-items:center;justify-content:center;background:#0d120e;border-radius:6px;overflow:hidden;margin-bottom:6px}.preview img,.preview video{width:100%;height:100%;object-fit:cover}.preview video{background:#000}.preview.missing{flex-direction:column;gap:4px;color:#c2c9c3;text-align:center;padding:8px}.file-icon{font-size:27px;color:var(--green);font-weight:750}.audio-preview{width:100%;margin:7px 0}.file-actions{display:flex;gap:6px;margin-top:7px}.file-actions a{padding:4px 7px;border:1px solid #405045;border-radius:6px;font-size:11px}.gallery-filters{display:flex;flex-wrap:wrap;gap:7px;min-width:0;max-width:100%}.filter-pill{padding:7px 12px;border:1px solid #405045;border-radius:999px;background:#151d17;color:#eaf1eb;cursor:pointer}.filter-pill.active{background:var(--green);border-color:var(--green);color:#071009;font-weight:700}.filter-pill:focus-visible{outline:2px solid #b5f7c5;outline-offset:2px}.pager{margin-top:8px}
 #qr{background:white;padding:8px;border-radius:8px;max-width:100%;height:auto}.qr-copy{margin:4px 0 8px;color:var(--muted)}
 @media(max-width:720px){.chat-time{white-space:normal;max-width:110px}header{display:block}nav{margin-top:5px}.hook-form{grid-template-columns:repeat(2,minmax(0,1fr))}.hook-form .wide{grid-column:1/-1}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.chat-row summary{grid-template-columns:minmax(0,1fr) auto}.chat-snippet{grid-column:1/-1;grid-row:2}.chat-time{grid-column:2;grid-row:1}.tiles{grid-template-columns:repeat(auto-fill,minmax(135px,1fr))}.mcp-grid{grid-template-columns:minmax(0,1fr)}.mcp-clients{grid-column:1;grid-row:1}.mcp-main{grid-column:1;grid-row:2}}
 @media(max-width:420px){main{padding:0 8px}.hook-form{grid-template-columns:1fr}.hook-form .wide{grid-column:auto}.client-line{grid-template-columns:1fr;gap:2px}td.actions button{padding:3px 4px}th,td{padding:5px 3px}}
@@ -546,9 +661,9 @@ async function refreshMcp(){
  }finally{refreshBusy=false}
 }
 function galleryIcon(f){const ext=(f.name.split('.').pop()||'FILE').toUpperCase().slice(0,5);return f.kind==='document'?ext:f.kind.toUpperCase()}
-let gallerySignature='';async function gallery(page=0,type='all'){let d;try{d=await req(`/api/gallery?page=${page}&type=${encodeURIComponent(type)}`)}catch(e){noAccess();return}const signature=JSON.stringify(d);if(signature===gallerySignature&&document.querySelector('#type'))return;gallerySignature=signature;app.innerHTML=`<h1>Galer&#237;a local</h1><div class="row"><label>Tipo <select id="type">${['all','image','video','audio','document'].map(t=>`<option value="${t}" ${t===type?'selected':''}>${t==='all'?'Todos':t}</option>`).join('')}</select></label><span class="muted">${d.total} archivos &#183; ${d.available} locales &#183; ${d.not_downloaded} no descargados &#183; p&#225;gina ${page+1}</span></div><div class="tiles">${d.items.map(f=>`<article class="card file-card gallery-card"><div class="file-name">${esc(f.caption||f.name)}</div>${f.caption?`<div class="gallery-caption">${esc(f.name)}</div>`:''}<div class="file-meta">${esc(f.kind)}${f.mime_type?` &#183; ${esc(f.mime_type)}`:''}</div>${!f.available?`<div class="preview missing"><span class="file-icon">${esc(galleryIcon(f))}</span><b>No descargado localmente</b></div>`:f.kind==='image'?`<a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer"><div class="preview"><img loading="lazy" src="${esc(f.url)}" alt="${esc(f.caption||f.name)}"></div></a>`:f.kind==='video'?`<div class="preview"><video controls preload="metadata" playsinline src="${esc(f.url)}"></video></div>`:f.kind==='audio'?`<audio class="audio-preview" controls preload="none" src="${esc(f.url)}"></audio>`:`<div class="preview"><span class="file-icon">${esc(galleryIcon(f))}</span></div>`}${f.available?`<div class="file-meta">${esc(f.size_label)}</div><div class="file-actions"><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">Abrir</a><a href="${esc(f.download_url)}" download="${esc(f.download_name)}">Descargar</a></div>`:`<div class="file-meta">Vista previa y apertura no disponibles</div><button class="manual-download" data-download="${esc(f.download_id)}">Descargar</button>`}</article>`).join('')||'<p class="muted">No hay archivos para este filtro.</p>'}</div><div class="row pager"><button id="prev" ${page<=0?'disabled':''}>Anterior</button><button id="next" ${!d.more?'disabled':''}>Siguiente</button></div>`;document.querySelector('#type').onchange=e=>gallery(0,e.target.value);document.querySelector('#prev').onclick=()=>gallery(page-1,type);document.querySelector('#next').onclick=()=>gallery(page+1,type);document.querySelectorAll('.manual-download').forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent='Descargando…';try{await req('/api/media/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.download})});await gallery(page,type)}catch(e){b.disabled=false;b.textContent='Reintentar descarga';b.title=e.message}});schedulePeriodicRefresh(()=>gallery(page,type))}
+ let gallerySignature='',galleryRefreshTimer=null,galleryBusy=false;function scheduleGalleryRefresh(page,type){if(galleryRefreshTimer!==null)clearInterval(galleryRefreshTimer);galleryRefreshTimer=setInterval(()=>{if(!document.hidden&&!galleryBusy&&location.pathname==='/galeria')void gallery(page,type,true)},4000)}async function gallery(page=0,type='all',poll=false){if(poll&&galleryBusy)return;galleryBusy=true;let d;try{d=await req(`/api/gallery?page=${page}&type=${encodeURIComponent(type)}`)}catch(e){galleryBusy=false;noAccess();return}galleryBusy=false;const signature=JSON.stringify(d);if(signature===gallerySignature&&document.querySelector('.gallery-filters'))return;gallerySignature=signature;app.innerHTML=`<h1>Galer&#237;a local</h1><div class="row"><div class="gallery-filters" role="group" aria-label="Filtrar archivos">${[['all','Todos'],['image','Im&#225;genes'],['document','Documentos'],['audio','Audio'],['video','V&#237;deo']].map(([value,label])=>`<button type="button" class="filter-pill ${value===type?'active':''}" data-type="${value}" aria-pressed="${value===type}">${label}</button>`).join('')}</div><span class="muted">${d.total} archivos &#183; ${d.available} locales &#183; ${d.not_downloaded} no descargados &#183; p&#225;gina ${page+1}</span></div><div class="tiles">${d.items.map(f=>`<article class="card file-card gallery-card"><div class="file-name">${esc(f.caption||f.name)}</div>${f.caption?`<div class="gallery-caption">${esc(f.name)}</div>`:''}<div class="file-meta">${esc(f.kind)}${f.mime_type?` &#183; ${esc(f.mime_type)}`:''}</div>${!f.available?`<div class="preview missing"><span class="file-icon">${esc(galleryIcon(f))}</span><b>No descargado localmente</b></div>`:f.kind==='image'?`<a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer"><div class="preview"><img loading="lazy" src="${esc(f.url)}" alt="${esc(f.caption||f.name)}"></div></a>`:f.kind==='video'?`<div class="preview"><video controls preload="metadata" playsinline src="${esc(f.url)}"></video></div>`:f.kind==='audio'?`<audio class="audio-preview" controls preload="none" src="${esc(f.url)}"></audio>`:`<div class="preview"><span class="file-icon">${esc(galleryIcon(f))}</span></div>`}${f.available?`<div class="file-meta">${esc(f.size_label)}</div><div class="file-actions">${f.kind!=='document'?`<a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">Abrir</a>`:''}<a href="${esc(f.download_url)}" download="${esc(f.download_name)}">Descargar</a></div>`:`<div class="file-meta">Vista previa y apertura no disponibles</div><button class="manual-download" data-download="${esc(f.download_id)}">Descargar</button>`}</article>`).join('')||'<p class="muted">No hay archivos para este filtro.</p>'}</div><div class="row pager"><button id="prev" ${page<=0?'disabled':''}>Anterior</button><button id="next" ${!d.more?'disabled':''}>Siguiente</button></div>`;document.querySelectorAll('.filter-pill').forEach(b=>b.onclick=()=>gallery(0,b.dataset.type));document.querySelector('#prev').onclick=()=>gallery(page-1,type);document.querySelector('#next').onclick=()=>gallery(page+1,type);document.querySelectorAll('.manual-download').forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent='Descargando…';try{await req('/api/media/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.download})});gallerySignature='';await gallery(page,type)}catch(e){b.disabled=false;b.textContent='Reintentar descarga';b.title=e.message}});scheduleGalleryRefresh(page,type)}
 async function dataPage(kind,page=0,notice=''){const names={chats:['Chats','/api/chats'],messages:['Mensajes','/api/messages'],contacts:['Contactos','/api/contacts']},[title,endpoint]=names[kind];let d;try{d=await req(`${endpoint}?page=${page}&size=20`)}catch(e){noAccess();return}if(page>0&&!d.items.length&&d.total){return dataPage(kind,page-1,notice)}const cols=kind==='chats'?['Chat','Vista previa','Actividad','Acciones']:kind==='messages'?['Chat','Mensaje','Hora','Acciones']:['Contacto','Tel\u00e9fono','Acciones'];const scope=kind==='chats'?'Borrado local: elimina solo este chat y sus mensajes asociados; no afecta WhatsApp remoto.':kind==='messages'?'Borrado local: elimina solo el registro seleccionado de esta SQLite; no afecta WhatsApp remoto.':'Borrado local: elimina solo este contacto de esta SQLite; no afecta WhatsApp remoto.';app.innerHTML=`<h1>${title}</h1><p class="small-note">${scope}</p><p id="delete-result" class="small-note" aria-live="polite">${esc(notice)}</p><section class="card"><div class="table-wrap"><table><thead><tr>${cols.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${d.items.map(x=>kind==='chats'?`<tr><td>${esc(x.name)}</td><td>${esc(x.preview)}</td><td>${esc(when(x.timestamp))}</td><td class="actions"><button class="danger local-delete" data-token="${esc(x.delete_token)}">Borrar</button></td></tr>`:kind==='messages'?`<tr><td>${esc(x.chat)}</td><td>${esc(x.text)}</td><td>${esc(when(x.timestamp))}</td><td class="actions"><button class="danger local-delete" data-token="${esc(x.delete_token)}">Borrar</button></td></tr>`:`<tr><td>${esc(x.name)}</td><td>${esc(x.phone||'?')}</td><td class="actions"><button class="danger local-delete" data-token="${esc(x.delete_token)}">Borrar</button></td></tr>`).join('')||`<tr><td colspan="${cols.length}" class="muted">No hay datos.</td></tr>`}</tbody></table></div><p class="small-note">${d.total} registros locales &#183; p&aacute;gina ${page+1}</p><div class="row pager"><button id="prev" ${page<=0?'disabled':''}>Anterior</button><button id="next" ${!d.more?'disabled':''}>Siguiente</button></div></section>`;document.querySelector('#prev').onclick=()=>dataPage(kind,page-1);document.querySelector('#next').onclick=()=>dataPage(kind,page+1);document.querySelectorAll('.local-delete').forEach(button=>button.onclick=async()=>{const confirmation=kind==='chats'?'Se borrar\u00e1 este chat y todos sus mensajes asociados \u00fanicamente de la SQLite local de WhatsApp MCP. No se borrar\u00e1 nada en WhatsApp. \u00bfContinuar?':kind==='messages'?'Se borrar\u00e1 \u00fanicamente este registro de la SQLite local de WhatsApp MCP. No se borrar\u00e1 nada en WhatsApp. \u00bfContinuar?':'Se borrar\u00e1 \u00fanicamente este contacto de la SQLite local de WhatsApp MCP. No se borrar\u00e1 nada en WhatsApp. \u00bfContinuar?';if(!confirm(confirmation))return;button.disabled=true;try{const result=await req('/api/local-record',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:kind==='chats'?'chat':kind==='messages'?'message':'contact',token:button.dataset.token})});const detail=kind==='chats'?`Chat local borrado; mensajes asociados: ${result.messages_deleted}.`:'Registro local borrado.';await dataPage(kind,page,detail)}catch(e){button.disabled=false;const status=document.querySelector('#delete-result');if(status)status.textContent=e.message||'No se pudo borrar el registro local.'}});schedulePeriodicRefresh(()=>dataPage(kind,page))}
-async function settings(){let d;try{d=await req('/api/settings')}catch(e){noAccess();return}app.innerHTML=`<h1>Configuración de WhatsApp MCP</h1><section class="card"><h2>Descarga multimedia</h2><label class="toggle-setting"><input id="auto-download" type="checkbox" ${d.auto_download_media?'checked':''}> Descargar imágenes automáticamente</label><p class="small-note">Desactivado por defecto. Los archivos ya descargados se muestran en Galería; los restantes conservan sus metadatos y pueden descargarse manualmente.</p><p id="settings-status" class="small-note" aria-live="polite"></p></section>`;document.querySelector('#auto-download').onchange=async e=>{const box=e.target;box.disabled=true;try{await req('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_download_media:box.checked})});document.querySelector('#settings-status').textContent='Preferencia guardada.'}catch(err){box.checked=!box.checked;document.querySelector('#settings-status').textContent='No se pudo guardar; vuelve a intentarlo.'}finally{box.disabled=false}}}
+async function settings(){let d;try{d=await req('/api/settings')}catch(e){noAccess();return}app.innerHTML=`<h1>Configuración de WhatsApp MCP</h1><section class="card"><h2>Descarga de adjuntos</h2><label class="toggle-setting"><input id="auto-download" type="checkbox" ${d.auto_download_media?'checked':''}> Descargar adjuntos autom&aacute;ticamente</label><p class="small-note">Descarga autom&aacute;ticamente los adjuntos nuevos recibidos mientras est&aacute; activado. No descarga el historial anterior; los pendientes pueden descargarse manualmente desde Galer&iacute;a.</p><p id="settings-status" class="small-note" aria-live="polite"></p></section>`;document.querySelector('#auto-download').onchange=async e=>{const box=e.target;box.disabled=true;try{await req('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_download_media:box.checked})});document.querySelector('#settings-status').textContent='Preferencia guardada.'}catch(err){box.checked=!box.checked;document.querySelector('#settings-status').textContent='No se pudo guardar; vuelve a intentarlo.'}finally{box.disabled=false}}}
 let liveSocket=null,liveRetry=null,liveRows=[],liveCount=0;
 const liveNodes=new WeakMap();
 function jsonTree(value,key){
@@ -682,9 +797,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             status = 206
         name = path.name.replace("\r", "_").replace("\n", "_")
-        disposition = "attachment" if download else "inline"
+        safe_mime = _safe_mime(path)
+        disposition = "attachment" if download or safe_mime == "application/octet-stream" else "inline"
         self.send_response(status)
-        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Content-Type", safe_mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -746,22 +862,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if kind=="contacts":
                     rows=db.execute("""SELECT rowid,jid,name,phone_number FROM contacts
-                        ORDER BY COALESCE(NULLIF(name,''),phone_number,'Contacto') COLLATE NOCASE LIMIT ? OFFSET ?""",
-                        (size+1,page*size)).fetchall() if "contacts" in tables else []
+                        ORDER BY COALESCE(NULLIF(name,''),phone_number,'Contacto') COLLATE NOCASE""").fetchall() if "contacts" in tables else []
                     total=db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0] if "contacts" in tables else 0
-                    items=[{"name":n or "Contacto","phone":p or "",
+                    items=[{"name":n or "Contacto","phone":_contact_phone(jid,p,db,tables),
                             "delete_token":_delete_token("contacts",rid,jid)}
-                           for rid,jid,n,p in rows[:size]]
+                           for rid,jid,n,p in rows[page*size:page*size+size]]
                 elif kind=="chats":
-                    rows=db.execute("""SELECT c.rowid,c.jid,c.name,m.content,m.timestamp FROM chats c
-                        LEFT JOIN messages m ON m.rowid=(SELECT x.rowid FROM messages x WHERE x.chat_jid=c.jid
-                        ORDER BY x.timestamp DESC,x.rowid DESC LIMIT 1)
-                        ORDER BY m.timestamp DESC LIMIT ? OFFSET ?""",(size+1,page*size)).fetchall()
+                    chat_rows=db.execute("SELECT rowid,jid,name FROM chats").fetchall()
+                    message_columns={r[1] for r in db.execute("PRAGMA table_info(messages)")}
+                    rows=[]
+                    for rid,jid,name in chat_rows:
+                        latest=_latest_nonprotocol_message(db,jid,message_columns)
+                        rows.append((rid,jid,name,latest[2] if latest else None,
+                                     latest[1] if latest else "",latest[3] if latest else None,
+                                     latest[4] if latest else None,latest[5] if latest else None))
+                    rows.sort(key=lambda r:(bool(r[4]),r[4] or "",-r[0]),reverse=True)
                     total=db.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
                     items=[{"name":_chat_display_name(db,jid,name,tables),
-                            "preview":_preview_for_record(content,None,None,None)[0] if content else "Sin mensajes recientes",
+                            "preview":_preview_for_record(content,media,filename,raw)[0] if content or media or filename or raw else "Sin mensajes recientes",
                             "timestamp":stamp or "","delete_token":_delete_token("chats",rid,jid)}
-                           for rid,jid,name,content,stamp in rows[:size]]
+                            for rid,jid,name,content,stamp,media,filename,raw in rows[page*size:page*size+size]]
                 else:
                     columns={r[1] for r in db.execute("PRAGMA table_info(messages)")}
                     raw_expr="m.raw_message" if "raw_message" in columns else "NULL"
@@ -786,7 +906,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 text=_preview_for_record(content,media_type,filename,raw_message)[0]
                             items.append({"text":text[:180],"timestamp":stamp or "",
                                 "from":"Tú" if mine else "Chat",
-                                "chat":_chat_display_name(db,jid,name,tables) if jid else (name or "Chat"),
+                                "chat":_chat_display_for_message(db,message_chat,name or jid,tables),
                                 "delete_token":_delete_token("messages",rowid,[message_id,message_chat])})
                         total+=1
             self._json({"items":items,"total":total,"page":page,"more":(page+1)*size<total})
@@ -857,52 +977,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 message_columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
                 if not {"chat_jid", "timestamp"}.issubset(message_columns):
                     self._json({"items": []}); return
-                content_expr = "m.content" if "content" in message_columns else "NULL"
-                media_expr = "m.media_type" if "media_type" in message_columns else "NULL"
-                filename_expr = "m.filename" if "filename" in message_columns else "NULL"
-                raw_expr = "m.raw_message" if "raw_message" in message_columns else "NULL"
                 media_column = "media_type" if "media_type" in message_columns else "NULL"
                 filename_column = "filename" if "filename" in message_columns else "NULL"
                 raw_column = "raw_message" if "raw_message" in message_columns else "NULL"
-                rows = db.execute(f"""SELECT c.jid, c.name, m.rowid, m.timestamp, {content_expr},
-                           {media_expr}, {filename_expr}, {raw_expr}
-                    FROM chats c LEFT JOIN messages m ON m.rowid=(
-                        SELECT m2.rowid FROM messages m2 WHERE m2.chat_jid=c.jid
-                        ORDER BY m2.timestamp DESC, m2.rowid DESC LIMIT 1)
-                    ORDER BY CASE WHEN m.timestamp IS NULL THEN 1 ELSE 0 END,
-                             m.timestamp DESC, COALESCE(c.name,'') COLLATE NOCASE
-                    LIMIT ?""", (limit,)).fetchall()
-            with closing(sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True, timeout=2)) as db:
                 items, index = [], {}
-                for jid, name, latest_rowid, timestamp, content, media_type, filename, raw_message in rows:
+                for jid, name in db.execute("SELECT jid,name FROM chats").fetchall():
+                    latest = _latest_nonprotocol_message(db, jid, message_columns)
+                    latest_rowid, timestamp = (latest[0],latest[1]) if latest else (None,"")
+                    content,media_type,filename,raw_message = latest[2:6] if latest else (None,None,None,None)
                     cid = hmac.new(_MEDIA_SECRET, f"chat:{jid}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
                     index[cid] = jid
                     chat_name = _chat_display_name(db, jid, name, tables)
                     has_records = latest_rowid is not None
-                    if has_records and _is_nonhuman_protocol_event(raw_message):
-                        candidates = db.execute(f"""SELECT m.timestamp,{content_expr.replace('m.','')},
-                                    {media_expr.replace('m.','')},{filename_expr.replace('m.','')},
-                                    {raw_expr.replace('m.','')}
-                                FROM messages m WHERE m.chat_jid=?
-                                ORDER BY m.timestamp DESC,m.rowid DESC""", (jid,))
-                        has_records = False
-                        timestamp = content = media_type = filename = raw_message = None
-                        for candidate in candidates:
-                            if _is_nonhuman_protocol_event(candidate[4]):
-                                continue
-                            timestamp,content,media_type,filename,raw_message=candidate
-                            has_records = True
-                            break
                     snippet, preview_kind, raw_kind, protocol_kind = _preview_for_record(
                         content, media_type, filename, raw_message
                     )
                     preview_timestamp = timestamp or ""
                     preview_is_older = False
                     if has_records and preview_kind == "empty":
+                        variants,device_pattern=_jid_query_variants(jid)
+                        where="chat_jid IN ("+",".join("?" for _ in variants)+")"
+                        params=list(variants)
+                        if device_pattern:
+                            where+=" OR chat_jid GLOB ?"
+                            params.append(device_pattern)
                         candidates = db.execute(f"""SELECT timestamp,content,{media_column},
                                     {filename_column},{raw_column}
-                                FROM messages WHERE chat_jid=?
-                                ORDER BY timestamp DESC,rowid DESC LIMIT 100""", (jid,))
+                                FROM messages WHERE {where}
+                                ORDER BY timestamp DESC,rowid DESC""",params)
                         for useful_time, useful_text, useful_media_type, useful_filename, useful_raw in candidates:
                             candidate_text, candidate_kind, _, _ = _preview_for_record(
                                 useful_text, useful_media_type, useful_filename, useful_raw
@@ -930,6 +1032,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "activity_kind": raw_kind,
                         "has_messages": has_records,
                     })
+                items.sort(key=lambda x:(bool(x["activity_timestamp"]),x["activity_timestamp"],x["id"]),reverse=True)
+                items=items[:limit]
                 with _MEDIA_LOCK:
                     _CHAT_INDEX.clear()
                     _CHAT_INDEX.update(index)
@@ -955,9 +1059,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 filename_expr = "filename" if "filename" in columns else "NULL"
                 raw_expr = "raw_message" if "raw_message" in columns else "NULL"
                 rows=[]
+                variants,device_pattern=_jid_query_variants(jid)
+                where="chat_jid IN ("+",".join("?" for _ in variants)+")"
+                params=list(variants)
+                if device_pattern:
+                    where+=" OR chat_jid GLOB ?"
+                    params.append(device_pattern)
                 candidates=db.execute(f"""SELECT timestamp,content,is_from_me,{media_expr},
-                                {filename_expr},{raw_expr}
-                    FROM messages WHERE chat_jid=? ORDER BY timestamp DESC,rowid DESC""", (jid,))
+                                 {filename_expr},{raw_expr}
+                    FROM messages WHERE {where} ORDER BY timestamp DESC,rowid DESC""", params)
                 for candidate in candidates:
                     if _is_nonhuman_protocol_event(candidate[5]):
                         continue
@@ -1047,7 +1157,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     url = f"/media/{fid}?cap={cap}"
                                     items.append({"available": True, "name": found.name, "kind": category,
                                         "caption":str(caption or "")[:300],
-                                        "mime_type": mimetypes.guess_type(found.name)[0] or "application/octet-stream",
+                                         "mime_type": _safe_mime(found),
                                         "size_label": f"{found.stat().st_size:,} bytes",
                                         "url": url, "download_url": url + "&download=1",
                                         "download_name": found.name, "mtime": found.stat().st_mtime})
@@ -1071,7 +1181,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fid, cap = _media_capability(resolved)
             url = f"/media/{fid}?cap={cap}"
             items.append({"available": True, "name": resolved.name, "kind": category,
-                "mime_type": mimetypes.guess_type(resolved.name)[0] or "application/octet-stream",
+                "mime_type": _safe_mime(resolved),
                 "size_label": f"{resolved.stat().st_size:,} bytes",
                 "url": url, "download_url": url + "&download=1",
                 "download_name": resolved.name, "mtime": resolved.stat().st_mtime})

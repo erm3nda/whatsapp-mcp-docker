@@ -44,8 +44,9 @@ class DashboardRoutesTests(unittest.TestCase):
         qr.mcp_client_registry.init_registry(str(db_path), "streamable-http", True)
         media = self.store / "media"
         media.mkdir()
+        fixture_png=b"\x89PNG\r\n\x1a\n"+b"\x00"*8+b"IEND\xaeB`\x82"
         for i in range(25):
-            (media / f"image-{i:02}.jpg").write_bytes(b"synthetic-image")
+            (media / f"image-{i:02}.png").write_bytes(fixture_png)
         (self.store / "session.db").write_bytes(b"do not serve")
         self.patch_store = patch.object(qr, "STORE_DIR", self.store)
         self.patch_media = patch.object(qr, "MEDIA_DIR", self.store)
@@ -284,6 +285,13 @@ class DashboardRoutesTests(unittest.TestCase):
         self.assertTrue(json.loads(body)["auto_download_media"])
         with self.assertRaises(urllib.error.HTTPError):
             self.request("/api/settings",method="PUT",body={"auto_download_media":"yes"})
+        with closing(sqlite3.connect(self.store/"messages.db")) as db:
+            db.execute("UPDATE panel_settings SET value='1' WHERE key='auto_download_media'")
+            db.commit()
+        _,body,_=self.request("/api/settings")
+        self.assertTrue(json.loads(body)["auto_download_media"])
+        _,page,_=self.request("/configuracion")
+        self.assertIn("Descargar adjuntos autom&aacute;ticamente".encode(),page)
 
     def test_manual_gallery_download_is_fixture_only_and_refreshes_to_available(self):
         with closing(sqlite3.connect(self.store/"messages.db")) as db:
@@ -307,6 +315,19 @@ class DashboardRoutesTests(unittest.TestCase):
             download.assert_called_once()
         _,body,_=self.request("/api/gallery?page=0&type=video")
         self.assertTrue(json.loads(body)["items"][0]["available"])
+
+    def test_manual_download_failure_stays_retryable_and_returns_no_private_details(self):
+        with closing(sqlite3.connect(self.store/"messages.db")) as db:
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                       ("fixture-error","a","","2026-03-01 09:00:00",0,"document","private-name.pdf",b""))
+            db.commit()
+        _,body,_=self.request("/api/gallery?page=0&type=document")
+        item=next(x for x in json.loads(body)["items"] if x["name"]=="private-name.pdf")
+        with patch.object(qr,"_request_media_download",return_value={"success":False}):
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                self.request("/api/media/download",method="POST",body={"id":item["download_id"]})
+        self.assertEqual(err.exception.code,502)
+        self.assertNotIn("private-name",err.exception.read().decode())
 
     def test_mcp_catalog_unavailable_and_separate_protocol_path(self):
         _, body, _ = self.request("/api/mcp-catalog")
@@ -347,10 +368,11 @@ class DashboardRoutesTests(unittest.TestCase):
         self.assertRegex(item["url"], r"^/media/[a-f0-9]{32}\?cap=[a-f0-9]{64}$")
         status, content, headers = self.request_with_headers(item["url"], {})
         self.assertEqual(status, 200)
-        self.assertEqual(headers.get_content_type(), "image/jpeg")
+        self.assertEqual(headers.get_content_type(), "image/png")
         self.assertIn("inline", headers["Content-Disposition"])
         status, part, headers = self.request_with_headers(item["url"], {"Range":"bytes=1-3"})
-        self.assertEqual((status, len(part), headers["Content-Range"]), (206, 3, f"bytes 1-3/15"))
+        file_size=(self.store/"media"/"image-00.png").stat().st_size
+        self.assertEqual((status, len(part), headers["Content-Range"]), (206, 3, f"bytes 1-3/{file_size}"))
         status, _, headers = self.request_with_headers(item["download_url"], {})
         self.assertEqual(status, 200)
         self.assertIn("attachment", headers["Content-Disposition"])
@@ -390,6 +412,90 @@ class DashboardRoutesTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as err:
             self.request("/api/chat-messages?id=invalid")
         self.assertEqual(err.exception.code, 404)
+
+    def test_chat_lists_choose_latest_human_after_protocol_and_sort_newest_first(self):
+        from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
+        protocol=Message();protocol.protocolMessage.type=5
+        image=Message();image.imageMessage.SetInParent()
+        # Chat A's latest row is protocol-only; its genuine captionless image
+        # is the preview/activity. The device-suffixed message JID must map to
+        # the same base chat JID for both list and summary queries.
+        with closing(sqlite3.connect(self.store/"messages.db")) as db:
+            db.execute("UPDATE chats SET jid=? WHERE jid='a'",("15550000001@s.whatsapp.net",))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                ("device-image","15550000001:77@s.whatsapp.net","","2027-04-01 12:00:00",0,"image","",image.SerializeToString()))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                ("later-protocol","15550000001@s.whatsapp.net","", "2027-04-01 13:00:00",0,None,None,protocol.SerializeToString()))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                ("newer-human","b","latest fixture text","2027-04-01 12:30:00",0,None,None,b""))
+            db.commit()
+        _,body,_=self.request("/api/chats?page=0&size=10")
+        chats=json.loads(body)["items"]
+        self.assertEqual(chats[0]["name"],"B")
+        a=next(row for row in chats if row["name"]=="A")
+        self.assertEqual(a["preview"],"Imagen adjunta")
+        self.assertEqual(a["timestamp"],"2027-04-01 12:00:00")
+        _,body,_=self.request("/api/recent-chats?limit=10")
+        recent=json.loads(body)["items"]
+        self.assertEqual(recent[0]["name"],"B")
+        a=next(row for row in recent if row["name"]=="A")
+        self.assertEqual((a["snippet"],a["timestamp"]),("Imagen adjunta","2027-04-01 12:00:00"))
+
+    def test_contact_phones_normalize_device_jid_and_never_expose_unresolved_lid(self):
+        with closing(sqlite3.connect(self.store/"messages.db")) as db:
+            db.executemany("INSERT INTO contacts VALUES(?,?,?)",[
+                ("15550000001:77@s.whatsapp.net","Phone device",""),
+                ("fixture-known@lid","Mapped LID",""),
+                ("fixture-unknown@lid","Unknown LID","15559999999"),
+            ])
+            db.execute("INSERT INTO lid_mappings VALUES(?,?)",
+                       ("fixture-known@lid","15550000002:77@s.whatsapp.net"))
+            db.commit()
+        _,body,_=self.request("/api/contacts?page=0&size=10")
+        items=json.loads(body)["items"]
+        by_name={x["name"]:x["phone"] for x in items}
+        self.assertEqual(by_name["Phone device"],"15550000001")
+        self.assertEqual(by_name["Mapped LID"],"15550000002")
+        self.assertEqual(by_name["Unknown LID"],"")
+
+    def test_gallery_document_image_preview_is_signature_checked_and_other_docs_download_only(self):
+        png=(b"\x89PNG\r\n\x1a\n"+b"\x00"*8+b"IEND\xaeB`\x82")
+        with closing(sqlite3.connect(self.store/"messages.db")) as db:
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",[
+                ("document-png","a","","2026-03-02 09:00:00",0,"document","original-name.png",b""),
+                ("pending-document","b","","2026-03-02 09:01:00",0,"document","pending.pdf",b""),
+                ("fake-png","a","","2026-03-02 09:02:00",0,"document","fake.png",b""),
+            ])
+            db.commit()
+        (self.store/"a").mkdir(exist_ok=True)
+        (self.store/"a"/"original-name.png").write_bytes(png)
+        (self.store/"a"/"fake.png").write_text("<html>not an image</html>",encoding="utf-8")
+        _,body,_=self.request("/api/gallery?page=0&type=all")
+        items=json.loads(body)["items"]
+        actual=next(item for item in items if item.get("name")=="original-name.png")
+        self.assertTrue(actual["available"])
+        self.assertEqual((actual["kind"],actual["mime_type"]),("image","image/png"))
+        fake=next(item for item in items if item.get("name")=="fake.png")
+        self.assertEqual((fake["kind"],fake["mime_type"]),("document","application/octet-stream"))
+        self.assertTrue(fake["available"])
+        _,body,_=self.request("/api/gallery?page=0&type=document")
+        pending=next(item for item in json.loads(body)["items"] if item.get("name")=="pending.pdf")
+        self.assertFalse(pending["available"])
+        self.assertRegex(pending["download_id"],r"^[a-f0-9]{64}$")
+        status,_,headers=self.request_with_headers(fake["url"],{})
+        self.assertEqual(status,200)
+        self.assertEqual(headers.get_content_type(),"application/octet-stream")
+        self.assertIn("attachment",headers["Content-Disposition"])
+
+    def test_gallery_markup_uses_accessible_wrapping_filter_pills_and_fast_ajax(self):
+        _,page,_=self.request("/galeria")
+        html=page.decode()
+        self.assertIn('role="group" aria-label="Filtrar archivos"',html)
+        self.assertIn('aria-pressed="${value===type}"',html)
+        self.assertIn("gallery-filters",html)
+        self.assertIn("setInterval(()=>{if(!document.hidden",html)
+        self.assertNotIn('<select id="type">',html)
+        self.assertIn("gallery(0,b.dataset.type)",html)
 
     def test_recent_chat_resolves_lid_to_contact_without_exposing_ids(self):
         lid = "synthetic-contact@lid"
