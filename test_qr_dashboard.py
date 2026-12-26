@@ -225,10 +225,7 @@ class DashboardRoutesTests(unittest.TestCase):
             db.execute("INSERT INTO chats VALUES(?,?,?)", (lid, lid, "ignored"))
             db.commit()
         _, body, _ = self.request("/api/recent-chats?limit=20")
-        item = next(
-            item for item in json.loads(body)["items"]
-            if item["name"] == "Contacto directo · sin nombre ni número verificado"
-        )
+        item = next(item for item in json.loads(body)["items"] if item["name"] == "Sin identificar")
         self.assertEqual(item["snippet"], "Sin mensajes registrados")
         self.assertEqual(item["timestamp"], "")
         self.assertFalse(item["has_messages"])

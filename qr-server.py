@@ -155,7 +155,7 @@ def _clean_chat_name(name, jid=""):
     if jid.endswith("@broadcast"):
         return "Lista de difusión"
     if jid.endswith("@s.whatsapp.net") or jid.endswith("@lid"):
-        return "Contacto directo · sin nombre ni número verificado"
+        return "Sin identificar"
     return "Conversación"
 
 
